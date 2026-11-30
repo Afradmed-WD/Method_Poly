@@ -1,5 +1,6 @@
 {
   "$schema": "https://openapi.vercel.sh/vercel.json",
   "framework": "express",
+  "outputDirectory": ".",
   "regions": ["fra1"]
 }
