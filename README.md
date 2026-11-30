@@ -5,8 +5,9 @@ Plateforme de partage pour les étudiants de l'École Polytechnique : cours, ré
 Réalisé par **Mohamed Afrad**.
 
 ## Fonctionnalités
-- Inscription et connexion réservées aux adresses **@e-polytechnique.ma**
-- Le **premier compte inscrit** devient administrateur (peut supprimer n'importe quelle ressource)
+- Connexion par **nom d'utilisateur seul** (pas d'email ni de mot de passe) : le compte est créé à la première visite
+- Le **premier compte** devient administrateur (peut supprimer n'importe quelle ressource)
+- ⚠ Sans mot de passe, n'importe qui peut entrer avec n'importe quel nom : à réserver à un groupe de confiance
 - Ajout de modules et de ressources (texte et/ou fichier jusqu'à 50 Mo), avec le nom de l'auteur
 - Notifications (cloche) quand un autre membre ajoute quelque chose
 - Recherche par titre, contenu, module, année ou auteur
@@ -38,7 +39,7 @@ Le bucket de fichiers `fichiers` est créé automatiquement au premier démarrag
 2. Framework Preset : **Other** (ne rien changer d'autre).
 3. **Environment Variables** : ajouter `DATABASE_URL`, `SUPABASE_URL` et `SUPABASE_SERVICE_KEY`.
 4. **Deploy**. Le site est en ligne sur `https://method-poly.vercel.app` (ou un nom proche).
-5. S'inscrire en premier pour devenir administrateur.
+5. Entrer en premier (avec votre nom) pour devenir administrateur.
 
 À chaque `git push` sur GitHub, Vercel redéploie automatiquement.
 

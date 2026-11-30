@@ -6,14 +6,15 @@
 const express = require('express');
 const cookieSession = require('cookie-session');
 const multer = require('multer');
-const bcrypt = require('bcryptjs');
 const crypto = require('crypto');
 const fs = require('fs');
 const path = require('path');
 
 const PORT = process.env.PORT || 3000;
-const EMAIL_DOMAIN = 'e-polytechnique.ma';
-const EMAIL_RE = /^[a-z0-9._%+-]+@e-polytechnique\.ma$/;
+// Connexion par nom d'utilisateur seul : 2 à 30 caractères (lettres, chiffres, espace, . _ -)
+const NAME_RE = /^[\p{L}\p{N}][\p{L}\p{N} ._-]{1,29}$/u;
+const cleanName = (s) => String(s || '').normalize('NFC').trim().replace(/\s+/g, ' ');
+const userKey = (s) => cleanName(s).toLowerCase(); // « Mohamed Afrad » et « mohamed afrad » = même compte
 const MAX_FILE = 50 * 1024 * 1024;
 const DATA_DIR = process.env.DATA_DIR || path.join(__dirname, 'data');
 
@@ -54,9 +55,10 @@ async function initDb() {
   const schema = [
     `CREATE TABLE IF NOT EXISTS users (
       id SERIAL PRIMARY KEY,
-      email TEXT UNIQUE NOT NULL,
+      ukey TEXT UNIQUE,
+      email TEXT UNIQUE,
       fullname TEXT NOT NULL,
-      password_hash TEXT NOT NULL,
+      password_hash TEXT,
       is_admin BOOLEAN NOT NULL DEFAULT FALSE,
       notif_seen_id INTEGER NOT NULL DEFAULT 0,
       created_at TIMESTAMPTZ NOT NULL DEFAULT now())`,
@@ -82,6 +84,19 @@ async function initDb() {
     'CREATE INDEX IF NOT EXISTS resources_module ON resources(module_id)',
   ];
   for (const s of schema) await q(s);
+
+  // Migration : connexion par nom d'utilisateur seul (plus d'email ni de mot de passe)
+  await q('ALTER TABLE users ADD COLUMN IF NOT EXISTS ukey TEXT');
+  await q('ALTER TABLE users ALTER COLUMN email DROP NOT NULL');
+  await q('ALTER TABLE users ALTER COLUMN password_hash DROP NOT NULL');
+  for (const u of await q('SELECT id, fullname FROM users WHERE ukey IS NULL ORDER BY id')) {
+    const base = userKey(u.fullname) || 'membre';
+    let key = base;
+    for (let i = 2; await one('SELECT 1 FROM users WHERE ukey = $1', [key]); i++) key = `${base} ${i}`;
+    await q('UPDATE users SET ukey = $1 WHERE id = $2', [key, u.id]);
+  }
+  await q('CREATE UNIQUE INDEX IF NOT EXISTS users_ukey ON users(ukey)');
+
   const SEED = [
     ['INF4011', 'Qualité du logiciel', 4],
     ['INF4021', 'Base de données NoSQL', 4],
@@ -266,7 +281,7 @@ app.use(cookieSession({
 }));
 
 app.use(ah(async (req, res, next) => {
-  res.locals.user = req.session.uid ? await one('SELECT id, email, fullname, is_admin, notif_seen_id FROM users WHERE id = $1', [req.session.uid]) : null;
+  res.locals.user = req.session.uid ? await one('SELECT id, fullname, is_admin, notif_seen_id FROM users WHERE id = $1', [req.session.uid]) : null;
   if (req.session.uid && !res.locals.user) req.session.uid = null;
   if (!req.session.csrf) req.session.csrf = crypto.randomBytes(16).toString('hex');
   next();
@@ -341,7 +356,7 @@ ${opts.bare ? '' : `<header class="topbar"><div class="wrap">
   <form class="search" action="/search">${icon('search')}<input name="q" placeholder="Rechercher un cours, un TP, un examen…" value="${esc(opts.q || '')}"></form>
   ${u ? `<nav><a class="btn primary" href="/add">${icon('plus')}Ajouter</a>
     ${bell(req, u, res.locals.notif)}
-    <span class="who">${avatar(u.fullname, 'sm')}<span><b>${esc(u.fullname)}</b><small>${esc(u.email)}</small></span></span>
+    <span class="who">${avatar(u.fullname, 'sm')}<span><b>${esc(u.fullname)}</b><small>${u.is_admin ? 'Administrateur' : 'Membre'}</small></span></span>
     <a href="/logout" class="iconbtn" title="Déconnexion">${icon('logout')}</a></nav>` : ''}
 </div></header>`}
 <main class="wrap">${body}</main>
@@ -392,7 +407,6 @@ function resourceRow(r) {
 app.get('/login', (req, res) => {
   if (res.locals.user) return res.redirect('/');
   const err = req.query.err ? `<p class="error">${esc(req.query.err)}</p>` : '';
-  const tab = req.query.tab === 'signup' ? 'signup' : 'login';
   const next = esc(req.query.next || '/');
   res.send(page(res, 'Connexion', `
   <div class="auth">
@@ -408,58 +422,36 @@ app.get('/login', (req, res) => {
       </ul>
     </div>
     <div class="auth-panel card">
-      <div class="seg"><a href="/login?tab=login" class="${tab === 'login' ? 'on' : ''}">Connexion</a><a href="/login?tab=signup" class="${tab === 'signup' ? 'on' : ''}">S'inscrire</a></div>
-      ${err}
-      ${tab === 'login' ? `
       <form method="post" action="/login">
-        <h2>Bon retour</h2><p class="muted">Connectez-vous avec votre email @${EMAIL_DOMAIN}</p>
+        <h2>Bienvenue</h2><p class="muted">Entrez votre nom d'utilisateur pour accéder au site.</p>
+        ${err}
         ${csrf(req)}<input type="hidden" name="next" value="${next}">
-        <label>Email<span class="field">${icon('mail')}<input name="email" type="email" required autocomplete="email" placeholder="prenom.nom@${EMAIL_DOMAIN}"></span></label>
-        <label>Mot de passe<span class="field">${icon('lock')}<input name="password" type="password" required autocomplete="current-password"></span></label>
-        <button class="btn primary full">Se connecter</button>
-        <p class="switch">Pas encore de compte ? <a href="/login?tab=signup">Créer un compte</a></p>
-      </form>` : `
-      <form method="post" action="/register">
-        <h2>Créer un compte</h2><p class="muted">Réservé aux adresses <b>@${EMAIL_DOMAIN}</b></p>
-        ${csrf(req)}
-        <label>Nom complet<span class="field">${icon('user')}<input name="fullname" required maxlength="60" placeholder="Prénom Nom"></span></label>
-        <label>Email de l'école<span class="field">${icon('mail')}<input name="email" type="email" required autocomplete="email" pattern="[A-Za-z0-9._%+\\-]+@e-polytechnique\\.ma" title="Utilisez votre adresse @${EMAIL_DOMAIN}" placeholder="prenom.nom@${EMAIL_DOMAIN}"></span></label>
-        <label>Mot de passe <small>(6 caractères min.)</small><span class="field">${icon('lock')}<input name="password" type="password" required minlength="6" autocomplete="new-password"></span></label>
-        <button class="btn primary full">S'inscrire</button>
-        <p class="switch">Déjà inscrit ? <a href="/login?tab=login">Se connecter</a></p>
-      </form>`}
+        <label>Nom d'utilisateur<span class="field">${icon('user')}<input name="username" required minlength="2" maxlength="30" autocomplete="username" autofocus placeholder="Ex : Mohamed Afrad"></span></label>
+        <button class="btn primary full">Entrer</button>
+        <p class="switch">Première visite ? Votre compte est créé automatiquement avec ce nom.</p>
+      </form>
     </div>
   </div>`, { bare: true }));
 });
 
 const safeNext = (n) => (typeof n === 'string' && n.startsWith('/') && !n.startsWith('//') ? n : '/');
 
+// Nom d'utilisateur seul : s'il existe on se connecte, sinon le compte est créé
 app.post('/login', checkCsrf, ah(async (req, res) => {
-  const email = String(req.body.email || '').trim().toLowerCase();
-  const u = await one('SELECT * FROM users WHERE email = $1', [email]);
-  if (!u || !(await bcrypt.compare(String(req.body.password || ''), u.password_hash)))
-    return res.redirect('/login?err=' + encodeURIComponent('Email ou mot de passe incorrect'));
+  const name = cleanName(req.body.username);
+  const next = safeNext(req.body.next);
+  if (!NAME_RE.test(name))
+    return res.redirect('/login?next=' + encodeURIComponent(next) + '&err=' + encodeURIComponent("Nom invalide : 2 à 30 caractères (lettres, chiffres, espace, . _ -)"));
+  const key = userKey(name);
+  let u = await one('SELECT id FROM users WHERE ukey = $1', [key]);
+  if (!u) {
+    const isFirst = (await one('SELECT COUNT(*)::int AS n FROM users')).n === 0;
+    const maxId = (await one('SELECT COALESCE(MAX(id), 0)::int AS m FROM resources')).m;
+    await q('INSERT INTO users (ukey, fullname, is_admin, notif_seen_id) VALUES ($1, $2, $3, $4) ON CONFLICT (ukey) DO NOTHING', [key, name, isFirst, maxId]);
+    u = await one('SELECT id FROM users WHERE ukey = $1', [key]);
+  }
   req.session.uid = u.id;
-  res.redirect(safeNext(req.body.next));
-}));
-
-app.post('/register', checkCsrf, ah(async (req, res) => {
-  const email = String(req.body.email || '').trim().toLowerCase();
-  const fullname = String(req.body.fullname || '').trim().replace(/\s+/g, ' ').slice(0, 60);
-  const password = String(req.body.password || '');
-  const fail = (m) => res.redirect('/login?tab=signup&err=' + encodeURIComponent(m));
-  if (!EMAIL_RE.test(email)) return fail(`Seules les adresses @${EMAIL_DOMAIN} sont acceptées`);
-  if (!fullname) return fail('Indiquez votre nom complet');
-  if (password.length < 6) return fail('Le mot de passe doit contenir au moins 6 caractères');
-  if (await one('SELECT 1 FROM users WHERE email = $1', [email])) return fail('Un compte existe déjà avec cet email');
-  const isFirst = (await one('SELECT COUNT(*)::int AS n FROM users')).n === 0;
-  const maxId = (await one('SELECT COALESCE(MAX(id), 0)::int AS m FROM resources')).m;
-  const hash = await bcrypt.hash(password, 10);
-  const r = await one(`INSERT INTO users (email, fullname, password_hash, is_admin, notif_seen_id) VALUES ($1, $2, $3, $4, $5)
-    ON CONFLICT (email) DO NOTHING RETURNING id`, [email, fullname, hash, isFirst, maxId]);
-  if (!r) return fail('Un compte existe déjà avec cet email');
-  req.session.uid = r.id;
-  res.redirect('/');
+  res.redirect(next);
 }));
 
 app.get('/logout', (req, res) => { req.session = null; res.redirect('/login'); });
@@ -673,7 +665,7 @@ app.post('/upload-url', checkCsrf, ah(async (req, res) => {
 
 app.get('/r/:id', ah(async (req, res) => {
   const id = intId(req.params.id);
-  const r = id && await one(`SELECT r.*, u.fullname, u.email, m.code, m.name AS module_name FROM resources r LEFT JOIN users u ON u.id = r.user_id
+  const r = id && await one(`SELECT r.*, u.fullname, m.code, m.name AS module_name FROM resources r LEFT JOIN users u ON u.id = r.user_id
     JOIN modules m ON m.id = r.module_id WHERE r.id = $1`, [id]);
   if (!r) return res.status(404), render(res, 'Introuvable', '<div class="card"><h2>Ressource introuvable</h2></div>');
   const t = typeOf(r.type);
@@ -686,7 +678,7 @@ app.get('/r/:id', ah(async (req, res) => {
   <article class="card">
     <div class="res-head"><span class="tag big">${icon(t.icon)}${t.label}</span>${r.year ? `<span class="tag light">${icon('calendar')}${esc(r.year)}</span>` : ''}</div>
     <h1>${esc(r.title)}</h1>
-    <div class="author">${avatar(r.fullname)}<span><small>Ajouté par</small><b>${esc(r.fullname || 'Utilisateur supprimé')}</b><small>${esc(r.email || '')}${r.email ? ' · ' : ''}${fmtDate(r.created_at)}</small></span></div>
+    <div class="author">${avatar(r.fullname)}<span><small>Ajouté par</small><b>${esc(r.fullname || 'Utilisateur supprimé')}</b><small>${fmtDate(r.created_at)}</small></span></div>
     ${r.content ? `<div class="content">${esc(r.content)}</div>` : ''}
     ${r.file_name ? `<div class="file"><span class="fname">${icon('clip')}<span>${esc(r.file_name)}<small>${fmtSize(r.file_size)}</small></span></span>
       <span>${isPdf || isImg ? `<a class="btn ghost" href="/files/${r.id}?inline=1" target="_blank">${icon('eye')}Ouvrir</a>` : ''}<a class="btn primary" href="/files/${r.id}">${icon('download')}Télécharger</a></span></div>
