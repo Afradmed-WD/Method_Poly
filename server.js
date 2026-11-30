@@ -240,13 +240,24 @@ app.use(express.urlencoded({ extended: false }));
 app.use('/static', express.static(path.join(__dirname, 'public')));
 // Initialisation (base + stockage) une seule fois par démarrage — aussi sur Vercel où il n'y a pas de app.listen
 let ready = null;
+let stage = 'démarrage';
 const init = () => (ready ||= (async () => {
+  stage = 'base de données';
   await initDb();
+  stage = 'stockage Supabase';
   await storage.init();
+  stage = 'prêt';
   console.log('Fichiers :', storage.name);
 })().catch((e) => { ready = null; throw e; }));
 
-app.get('/healthz', ah(async (req, res) => { await init(); res.send('ok'); }));
+// Diagnostic : indique quelle partie échoue (base ou stockage), sans jamais afficher de secret
+app.get('/healthz', async (req, res) => {
+  try { await init(); res.send('ok'); }
+  catch (e) {
+    const msg = String(e.message || e).replace(/postgres(ql)?:\/\/[^\s]+/gi, '[DATABASE_URL]').replace(/eyJ[\w.-]+|sb_secret_\w+/g, '[clé]');
+    res.status(500).type('text').send(`Erreur (${stage}) : ${msg}\nDATABASE_URL définie : ${!!process.env.DATABASE_URL} · SUPABASE_URL définie : ${!!SB_URL} · SUPABASE_SERVICE_KEY définie : ${!!SB_KEY}`);
+  }
+});
 app.use(ah(async (req, res, next) => { await init(); next(); }));
 app.use(cookieSession({
   name: 'mp', keys: [sessionSecret()], maxAge: 30 * 24 * 3600 * 1000, sameSite: 'lax', httpOnly: true,
