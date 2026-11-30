@@ -245,3 +245,6 @@ iframe.preview { height: 75vh; }
   .by { border-left: 0; padding-left: 60px; min-width: 0; width: 100%; }
   .row2 { grid-template-columns: 1fr; }
 }
+
+/* Progression de l'envoi d'un fichier */
+.upstatus { margin: 4px 0 12px; padding: 10px 14px; border-radius: 10px; background: var(--g100); color: var(--g700); font-weight: 600; font-size: 14px; }

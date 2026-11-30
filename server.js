@@ -10,7 +10,6 @@ const bcrypt = require('bcryptjs');
 const crypto = require('crypto');
 const fs = require('fs');
 const path = require('path');
-const { Readable } = require('stream');
 
 const PORT = process.env.PORT || 3000;
 const EMAIL_DOMAIN = 'e-polytechnique.ma';
@@ -18,10 +17,14 @@ const EMAIL_RE = /^[a-z0-9._%+-]+@e-polytechnique\.ma$/;
 const MAX_FILE = 50 * 1024 * 1024;
 const DATA_DIR = process.env.DATA_DIR || path.join(__dirname, 'data');
 
+const HOSTED = !!(process.env.VERCEL || process.env.RENDER);
+
 // ---------- Secret de session ----------
 function sessionSecret() {
   if (process.env.SESSION_SECRET) return process.env.SESSION_SECRET;
-  if (process.env.RENDER) {
+  // En ligne sans SESSION_SECRET : dérivé de la clé Supabase (secrète, stable entre les instances)
+  if (process.env.SUPABASE_SERVICE_KEY) return crypto.createHash('sha256').update('mp-session:' + process.env.SUPABASE_SERVICE_KEY).digest('hex');
+  if (HOSTED) {
     console.warn('⚠ SESSION_SECRET manquant : les sessions seront perdues à chaque redémarrage.');
     return crypto.randomBytes(32).toString('hex');
   }
@@ -40,7 +43,7 @@ async function initDb() {
   if (process.env.DATABASE_URL) {
     const { Pool } = require('pg');
     const local = /@(localhost|127\.0\.0\.1)[:/]/.test(process.env.DATABASE_URL);
-    pool = new Pool({ connectionString: process.env.DATABASE_URL, ssl: local ? false : { rejectUnauthorized: false }, max: 5 });
+    pool = new Pool({ connectionString: process.env.DATABASE_URL, ssl: local ? false : { rejectUnauthorized: false }, max: process.env.VERCEL ? 2 : 5, idleTimeoutMillis: 10000 });
     console.log('Base de données : Postgres distant');
   } else {
     const { PGlite } = await import('@electric-sql/pglite');
@@ -89,6 +92,7 @@ async function initDb() {
     ['LAG4012', 'Français 5 : Parcours personnalisé', 2],
     ['SKL4011', 'Intelligence Artificielle', null],
   ];
+  if ((await one('SELECT COUNT(*)::int AS n FROM modules')).n > 0) return;
   for (const [code, name, cr] of SEED)
     await q('INSERT INTO modules (code, name, semester, credits) VALUES ($1, $2, $3, $4) ON CONFLICT (code) DO NOTHING', [code, name, 'Semestre 7', cr]);
 }
@@ -105,29 +109,47 @@ function sbHeaders(extra = {}) {
   return h;
 }
 
+// Avec Supabase, les fichiers ne passent jamais par le serveur (limite de 4,5 Mo sur Vercel) :
+// le navigateur les envoie directement grâce à une URL signée, et les téléchargements redirigent vers une URL signée.
+const sbJson = async (method, p, body) => {
+  const r = await fetch(`${SB_URL}/storage/v1${p}`, {
+    method, headers: sbHeaders(body ? { 'Content-Type': 'application/json' } : {}), body: body ? JSON.stringify(body) : undefined,
+  });
+  const text = await r.text();
+  let data = null;
+  try { data = JSON.parse(text); } catch {}
+  return { ok: r.ok, status: r.status, data, text };
+};
+
 const storage = SB_URL && SB_KEY ? {
   name: 'Supabase Storage',
+  direct: true,
   async init() {
-    const r = await fetch(`${SB_URL}/storage/v1/bucket/${BUCKET}`, { headers: sbHeaders() });
-    if (r.ok) return;
-    const c = await fetch(`${SB_URL}/storage/v1/bucket`, {
-      method: 'POST', headers: sbHeaders({ 'Content-Type': 'application/json' }),
-      body: JSON.stringify({ id: BUCKET, name: BUCKET, public: false }),
-    });
-    if (!c.ok) throw new Error(`Impossible de créer le bucket "${BUCKET}" : ${c.status} ${await c.text()}`);
-    console.log(`Bucket "${BUCKET}" créé dans Supabase Storage`);
+    const cfg = { id: BUCKET, name: BUCKET, public: false, file_size_limit: MAX_FILE };
+    const r = await sbJson('GET', `/bucket/${BUCKET}`);
+    if (r.ok) { await sbJson('PUT', `/bucket/${BUCKET}`, cfg); return; }
+    const c = await sbJson('POST', '/bucket', cfg);
+    if (!c.ok && !/already exists/i.test(c.text)) throw new Error(`Impossible de créer le bucket "${BUCKET}" : ${c.status} ${c.text}`);
+    console.log(`Bucket "${BUCKET}" prêt dans Supabase Storage`);
   },
-  async put(key, buffer, type) {
-    const r = await fetch(`${SB_URL}/storage/v1/object/${BUCKET}/${key}`, {
-      method: 'POST', headers: sbHeaders({ 'Content-Type': type || 'application/octet-stream', 'x-upsert': 'false' }), body: buffer,
-    });
-    if (!r.ok) throw new Error(`Upload Supabase échoué : ${r.status} ${await r.text()}`);
+  // URL où le navigateur envoie le fichier (PUT), valable 2 h
+  async signUpload(key) {
+    const r = await sbJson('POST', `/object/upload/sign/${BUCKET}/${key}`);
+    if (!r.ok || !r.data?.url) throw new Error(`Signature d'envoi refusée : ${r.status} ${r.text}`);
+    return `${SB_URL}/storage/v1${r.data.url}`;
   },
-  async send(res, key) {
-    const r = await fetch(`${SB_URL}/storage/v1/object/${BUCKET}/${key}`, { headers: sbHeaders() });
-    if (!r.ok) return res.sendStatus(404);
-    if (r.headers.get('content-length')) res.setHeader('Content-Length', r.headers.get('content-length'));
-    Readable.fromWeb(r.body).pipe(res);
+  // Taille du fichier envoyé, ou null s'il n'existe pas
+  async stat(key) {
+    const r = await sbJson('POST', `/object/list/${BUCKET}`, { prefix: '', search: key, limit: 5 });
+    const f = r.ok && Array.isArray(r.data) ? r.data.find((o) => o.name === key) : null;
+    return f ? { size: Number(f.metadata?.size) || 0 } : null;
+  },
+  async signedUrl(key, downloadName) {
+    const r = await sbJson('POST', `/object/sign/${BUCKET}/${key}`, { expiresIn: 600 });
+    const u = r.data?.signedURL || r.data?.signedUrl;
+    if (!r.ok || !u) return null;
+    const full = `${SB_URL}/storage/v1${u}`;
+    return downloadName ? `${full}${full.includes('?') ? '&' : '?'}download=${encodeURIComponent(downloadName)}` : full;
   },
   async del(key) {
     await fetch(`${SB_URL}/storage/v1/object/${BUCKET}`, {
@@ -136,6 +158,7 @@ const storage = SB_URL && SB_KEY ? {
   },
 } : {
   name: 'disque local (data/uploads)',
+  direct: false,
   async init() { fs.mkdirSync(UPLOAD_DIR, { recursive: true }); },
   async put(key, buffer) { await fs.promises.writeFile(path.join(UPLOAD_DIR, key), buffer); },
   async send(res, key) {
@@ -215,10 +238,19 @@ const ah = (fn) => (req, res, next) => Promise.resolve(fn(req, res, next)).catch
 app.set('trust proxy', 1);
 app.use(express.urlencoded({ extended: false }));
 app.use('/static', express.static(path.join(__dirname, 'public')));
-app.get('/healthz', (req, res) => res.send('ok'));
+// Initialisation (base + stockage) une seule fois par démarrage — aussi sur Vercel où il n'y a pas de app.listen
+let ready = null;
+const init = () => (ready ||= (async () => {
+  await initDb();
+  await storage.init();
+  console.log('Fichiers :', storage.name);
+})().catch((e) => { ready = null; throw e; }));
+
+app.get('/healthz', ah(async (req, res) => { await init(); res.send('ok'); }));
+app.use(ah(async (req, res, next) => { await init(); next(); }));
 app.use(cookieSession({
   name: 'mp', keys: [sessionSecret()], maxAge: 30 * 24 * 3600 * 1000, sameSite: 'lax', httpOnly: true,
-  secure: process.env.RENDER === 'true',
+  secure: HOSTED,
 }));
 
 app.use(ah(async (req, res, next) => {
@@ -510,7 +542,8 @@ app.get('/add', ah(async (req, res) => {
   const err = req.query.err ? `<p class="error">${esc(req.query.err)}</p>` : '';
   await render(res, 'Ajouter', `
   <a class="back" href="/">${icon('back')}Retour</a>
-  <form method="post" action="/add" enctype="multipart/form-data" class="card narrow">
+  <form method="post" action="/add" enctype="multipart/form-data" class="card narrow" id="addform" data-direct="${storage.direct ? 1 : 0}">
+    <input type="hidden" name="file_key" value=""><input type="hidden" name="file_name" value="">
     <h2>${icon('plus')}Ajouter une ressource</h2>
     <p class="muted">Elle sera visible par tous les membres, avec votre nom : <b>${esc(res.locals.user.fullname)}</b>.</p>${err}
     ${csrf(req)}
@@ -521,8 +554,48 @@ app.get('/add', ah(async (req, res) => {
     <label>Année / session <small>(optionnel)</small><input name="year" maxlength="30" placeholder="2025-2026, Rattrapage 2024…"></label>
     <label>Contenu / notes <small>(optionnel — résumé, consignes, correction…)</small><textarea name="content" rows="9" maxlength="100000"></textarea></label>
     <label>Fichier <small>(optionnel — PDF, Word, PPT, ZIP, image, code… 50 Mo max)</small><input type="file" name="file"></label>
-    <button class="btn primary">${icon('plus')}Publier</button>
-  </form>`);
+    <p class="upstatus" id="upstatus" hidden></p>
+    <button class="btn primary" type="submit">${icon('plus')}Publier</button>
+  </form>
+  <script>
+  (function () {
+    var form = document.getElementById('addform');
+    if (form.getAttribute('data-direct') !== '1') return;
+    var input = form.querySelector('input[type=file]'), btn = form.querySelector('button[type=submit]'), st = document.getElementById('upstatus');
+    var MAX = ${MAX_FILE}, OK = ${ALLOWED_EXT};
+    function say(t) { st.hidden = !t; st.textContent = t || ''; }
+    form.addEventListener('submit', function (e) {
+      var f = input.files[0];
+      if (!f) return; // pas de fichier : envoi normal du formulaire
+      e.preventDefault();
+      if (!OK.test(f.name)) return alert('Format de fichier non accepté (PDF, Office, ZIP, images, code…).');
+      if (f.size > MAX) return alert('Fichier trop volumineux (50 Mo max).');
+      btn.disabled = true; say('Préparation de l\\'envoi…');
+      fetch('/upload-url', { method: 'POST', credentials: 'same-origin', headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
+        body: new URLSearchParams({ _csrf: form._csrf.value, name: f.name, size: String(f.size) }) })
+        .then(function (r) { return r.json().then(function (d) { if (!r.ok) throw new Error(d.error || 'erreur ' + r.status); return d; }); })
+        .then(function (d) {
+          return new Promise(function (resolve, reject) {
+            var x = new XMLHttpRequest();
+            x.open('PUT', d.url);
+            x.setRequestHeader('Content-Type', d.type);
+            x.setRequestHeader('x-upsert', 'false');
+            x.upload.onprogress = function (ev) { if (ev.lengthComputable) say('Envoi du fichier… ' + Math.round(ev.loaded * 100 / ev.total) + ' %'); };
+            x.onload = function () { x.status < 300 ? resolve(d) : reject(new Error('stockage ' + x.status)); };
+            x.onerror = function () { reject(new Error('connexion interrompue')); };
+            x.send(f);
+          });
+        })
+        .then(function (d) {
+          say('Publication…');
+          form.file_key.value = d.key; form.file_name.value = f.name;
+          input.disabled = true; // le fichier est déjà stocké, on n'envoie que les informations
+          form.submit();
+        })
+        .catch(function (err) { btn.disabled = false; say(''); alert("Le fichier n'a pas pu être envoyé : " + err.message); });
+    });
+  })();
+  </script>`);
 }));
 
 app.post('/add', (req, res, next) => {
@@ -536,9 +609,32 @@ app.post('/add', (req, res, next) => {
   const mod = modId && await one('SELECT id FROM modules WHERE id = $1', [modId]);
   const title = String(b.title || '').trim().slice(0, 150);
   const content = String(b.content || '').trim().slice(0, 100000);
-  if (!mod || !TYPES[b.type] || !title || (!content && !req.file))
+  // Fichier déjà envoyé directement à Supabase par le navigateur
+  let direct = null;
+  if (b.file_key) {
+    const key = String(b.file_key);
+    const name = String(b.file_name || '').slice(0, 200);
+    const st = storage.direct && key === req.session.upKey ? await storage.stat(key) : null;
+    req.session.upKey = null;
+    if (!st || !name || !ALLOWED_EXT.test(name)) {
+      if (st) await storage.del(key);
+      return res.redirect('/add?err=' + encodeURIComponent("Le fichier envoyé est introuvable. Réessayez."));
+    }
+    if (st.size > MAX_FILE) { await storage.del(key); return res.redirect('/add?err=' + encodeURIComponent('Fichier trop volumineux (50 Mo max)')); }
+    direct = { key, name, size: st.size };
+  }
+  if (!mod || !TYPES[b.type] || !title || (!content && !req.file && !direct)) {
+    if (direct) await storage.del(direct.key);
     return res.redirect('/add?err=' + encodeURIComponent('Ajoutez un titre et au moins un contenu texte ou un fichier (PDF, Office, ZIP, images, code).'));
+  }
+  if (direct) {
+    const r = await one(`INSERT INTO resources (module_id, type, title, year, content, file_name, file_path, file_size, user_id)
+      VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9) RETURNING id`, [mod.id, b.type, title, String(b.year || '').trim().slice(0, 30) || null,
+      content || null, direct.name, direct.key, direct.size, res.locals.user.id]);
+    return res.redirect('/r/' + r.id);
+  }
   let key = null;
+  if (req.file && storage.direct) return res.redirect('/add?err=' + encodeURIComponent("Activez JavaScript pour envoyer un fichier."));
   if (req.file) {
     key = crypto.randomBytes(16).toString('hex') + path.extname(req.file.originalname).toLowerCase();
     try { await storage.put(key, req.file.buffer, mimeOf(req.file.originalname)); }
@@ -548,6 +644,19 @@ app.post('/add', (req, res, next) => {
     VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9) RETURNING id`, [mod.id, b.type, title, String(b.year || '').trim().slice(0, 30) || null,
     content || null, req.file ? req.file.originalname : null, key, req.file ? req.file.size : null, res.locals.user.id]);
   res.redirect('/r/' + r.id);
+}));
+
+// Donne au navigateur une URL signée pour envoyer le fichier directement à Supabase
+app.post('/upload-url', checkCsrf, ah(async (req, res) => {
+  if (!storage.direct) return res.status(400).json({ error: 'Envoi direct non disponible' });
+  const name = String(req.body.name || '');
+  const size = Number(req.body.size);
+  if (!ALLOWED_EXT.test(name)) return res.status(400).json({ error: 'Format de fichier non accepté' });
+  if (!(size > 0) || size > MAX_FILE) return res.status(400).json({ error: 'Fichier trop volumineux (50 Mo max)' });
+  const key = crypto.randomBytes(16).toString('hex') + path.extname(name).toLowerCase();
+  const url = await storage.signUpload(key);
+  req.session.upKey = key;
+  res.json({ url, key, type: mimeOf(name) });
 }));
 
 app.get('/r/:id', ah(async (req, res) => {
@@ -590,6 +699,10 @@ app.get('/files/:id', ah(async (req, res) => {
   const r = id && await one('SELECT file_name, file_path FROM resources WHERE id = $1', [id]);
   if (!r || !r.file_path) return res.sendStatus(404);
   const inline = req.query.inline && /\.(pdf|png|jpe?g|gif|webp)$/i.test(r.file_name);
+  if (storage.direct) {
+    const url = await storage.signedUrl(r.file_path, inline ? null : r.file_name);
+    return url ? res.redirect(302, url) : res.sendStatus(404);
+  }
   res.setHeader('X-Content-Type-Options', 'nosniff');
   res.setHeader('Content-Type', inline ? mimeOf(r.file_name) : 'application/octet-stream');
   res.setHeader('Content-Disposition', `${inline ? 'inline' : 'attachment'}; filename*=UTF-8''${encodeURIComponent(r.file_name)}`);
@@ -647,9 +760,10 @@ app.use((err, req, res, next) => {
 });
 
 // ---------- Démarrage ----------
-(async () => {
-  await initDb();
-  await storage.init();
-  console.log('Fichiers :', storage.name);
-  app.listen(PORT, () => console.log(`Méthode Polytechnique en ligne : http://localhost:${PORT}`));
-})().catch((e) => { console.error('Démarrage impossible :', e.message); process.exit(1); });
+// Sur Vercel, api/index.js importe l'app ; en local ou sur un serveur classique, on écoute un port.
+module.exports = app;
+if (require.main === module) {
+  init()
+    .then(() => app.listen(PORT, () => console.log(`Méthode Polytechnique en ligne : http://localhost:${PORT}`)))
+    .catch((e) => { console.error('Démarrage impossible :', e.message); process.exit(1); });
+}
