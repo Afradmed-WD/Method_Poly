@@ -1,9 +1,4 @@
 {
   "$schema": "https://openapi.vercel.sh/vercel.json",
-  "regions": ["fra1"],
-  "outputDirectory": "public",
-  "functions": {
-    "api/index.js": { "includeFiles": "public/**", "maxDuration": 30 }
-  },
-  "rewrites": [{ "source": "/(.*)", "destination": "/api" }]
+  "regions": ["fra1"]
 }

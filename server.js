@@ -237,7 +237,8 @@ const app = express();
 const ah = (fn) => (req, res, next) => Promise.resolve(fn(req, res, next)).catch(next);
 app.set('trust proxy', 1);
 app.use(express.urlencoded({ extended: false }));
-app.use('/static', express.static(path.join(__dirname, 'public')));
+// public/ est servi tel quel (en local par Express, sur Vercel par le CDN) : public/static/style.css -> /static/style.css
+app.use(express.static(path.join(__dirname, 'public')));
 // Initialisation (base + stockage) une seule fois par démarrage — aussi sur Vercel où il n'y a pas de app.listen
 let ready = null;
 let stage = 'démarrage';
