@@ -6,7 +6,7 @@ Réalisé par **Mohamed Afrad**.
 
 ## Fonctionnalités
 - Connexion par **nom d'utilisateur seul** (pas d'email ni de mot de passe) : le compte est créé à la première visite
-- **Seul le compte `afradmed-WD` peut ajouter** des ressources et des modules (et supprimer). Ce compte est protégé par un mot de passe, choisi à sa première connexion.
+- **Seul le compte `afradmed-WD` peut ajouter, modifier** (catégorie, module, titre, année, contenu, fichier) **et supprimer** des ressources, et ajouter des modules. Ce compte est protégé par un mot de passe, choisi à sa première connexion.
 - Les autres membres consultent, téléchargent et reçoivent les notifications.
 - Ajout de modules et de ressources (texte et/ou fichier jusqu'à 50 Mo) par l'administrateur
 - Notifications (cloche) quand un autre membre ajoute quelque chose

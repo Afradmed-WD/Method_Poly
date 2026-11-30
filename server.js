@@ -115,6 +115,7 @@ async function initDb() {
   // Paramètres (mot de passe administrateur) ; seul le compte ADMIN_NAME est administrateur
   await q('CREATE TABLE IF NOT EXISTS settings (k TEXT PRIMARY KEY, v TEXT NOT NULL)');
   await q('ALTER TABLE users ADD COLUMN IF NOT EXISTS last_seen TIMESTAMPTZ');
+  await q('ALTER TABLE resources ADD COLUMN IF NOT EXISTS updated_at TIMESTAMPTZ');
   await q('UPDATE users SET is_admin = (ukey = $1) WHERE is_admin <> (ukey = $1)', [ADMIN_KEY]);
 
   const SEED = [
@@ -612,27 +613,32 @@ app.get('/m/:id', ah(async (req, res) => {
 }));
 
 // ---------- Ressources ----------
-app.get('/add', requireAdder, ah(async (req, res) => {
-  const mods = await q('SELECT * FROM modules ORDER BY semester, code');
-  const selMod = String(req.query.module || '');
-  const selType = TYPES[req.query.type] ? req.query.type : 'resume';
-  const err = req.query.err ? `<p class="error">${esc(req.query.err)}</p>` : '';
-  await render(res, 'Ajouter', `
-  <a class="back" href="/">${icon('back')}Retour</a>
-  <form method="post" action="/add" enctype="multipart/form-data" class="card narrow" id="addform" data-direct="${storage.direct ? 1 : 0}">
+// Formulaire commun à l'ajout et à la modification (r = ressource existante, ou null pour un ajout)
+function resourceForm(req, res, { r, mods, err, selMod, selType }) {
+  const edit = !!r;
+  const val = (k) => esc(r?.[k] ?? '');
+  const action = edit ? `/r/${r.id}/edit` : '/add';
+  return `
+  <a class="back" href="${edit ? `/r/${r.id}` : '/'}">${icon('back')}${edit ? 'Retour à la ressource' : 'Retour'}</a>
+  <form method="post" action="${action}" enctype="multipart/form-data" class="card narrow" id="addform" data-direct="${storage.direct ? 1 : 0}">
     <input type="hidden" name="file_key" value=""><input type="hidden" name="file_name" value="">
-    <h2>${icon('plus')}Ajouter une ressource</h2>
-    <p class="muted">Elle sera visible par tous les membres, avec votre nom : <b>${esc(res.locals.user.fullname)}</b>.</p>${err}
+    <h2>${icon(edit ? 'pencil' : 'plus')}${edit ? 'Modifier la ressource' : 'Ajouter une ressource'}</h2>
+    <p class="muted">${edit ? 'Les changements sont visibles immédiatement par tous les membres.' : `Elle sera visible par tous les membres, avec votre nom : <b>${esc(res.locals.user.fullname)}</b>.`}</p>${err ? `<p class="error">${esc(err)}</p>` : ''}
     ${csrf(req)}
-    <label>Type</label>
+    <label>Catégorie</label>
     <div class="typepick">${Object.entries(TYPES).map(([k, t]) => `<label><input type="radio" name="type" value="${k}" ${k === selType ? 'checked' : ''}><span>${icon(t.icon)}${t.label}</span></label>`).join('')}</div>
-    <label>Module<select name="module_id" required>${mods.map((m) => `<option value="${m.id}" ${String(m.id) === selMod ? 'selected' : ''}>${esc(m.code)} — ${esc(m.name)}</option>`).join('')}</select></label>
-    <label>Titre<input name="title" required maxlength="150" placeholder="Ex : Solution TP3 — MongoDB agrégations"></label>
-    <label>Année / session <small>(optionnel)</small><input name="year" maxlength="30" placeholder="2025-2026, Rattrapage 2024…"></label>
-    <label>Contenu / notes <small>(optionnel — résumé, consignes, correction…)</small><textarea name="content" rows="9" maxlength="100000"></textarea></label>
-    <label>Fichier <small>(optionnel — PDF, Word, PPT, ZIP, image, code… 50 Mo max)</small><input type="file" name="file"></label>
+    <label>Module<select name="module_id" required>${mods.map((m) => `<option value="${m.id}" ${String(m.id) === String(selMod) ? 'selected' : ''}>${esc(m.code)} — ${esc(m.name)}</option>`).join('')}</select></label>
+    <label>Titre<input name="title" required maxlength="150" value="${val('title')}" placeholder="Ex : Solution TP3 — MongoDB agrégations"></label>
+    <label>Année / session <small>(optionnel)</small><input name="year" maxlength="30" value="${val('year')}" placeholder="2025-2026, Rattrapage 2024…"></label>
+    <label>Contenu / notes <small>(optionnel — résumé, consignes, correction…)</small><textarea name="content" rows="9" maxlength="100000">${val('content')}</textarea></label>
+    ${edit && r.file_name ? `<div class="curfile">${icon('clip')}<span>Fichier actuel : <b>${esc(r.file_name)}</b> <small>${fmtSize(r.file_size)}</small></span>
+      <label class="check"><input type="checkbox" name="remove_file" value="1"> Supprimer ce fichier</label></div>` : ''}
+    <label>${edit && r.file_name ? 'Remplacer le fichier' : 'Fichier'} <small>(optionnel — PDF, Word, PPT, ZIP, image, code… 50 Mo max)</small><input type="file" name="file"></label>
     <p class="upstatus" id="upstatus" hidden></p>
-    <button class="btn primary" type="submit">${icon('plus')}Publier</button>
+    <div class="formactions">
+      <button class="btn primary" type="submit">${icon(edit ? 'checks' : 'plus')}${edit ? 'Enregistrer les modifications' : 'Publier'}</button>
+      ${edit ? `<a class="btn" href="/r/${r.id}">Annuler</a>` : ''}
+    </div>
   </form>
   <script>
   (function () {
@@ -664,7 +670,7 @@ app.get('/add', requireAdder, ah(async (req, res) => {
           });
         })
         .then(function (d) {
-          say('Publication…');
+          say('Enregistrement…');
           form.file_key.value = d.key; form.file_name.value = f.name;
           input.disabled = true; // le fichier est déjà stocké, on n'envoie que les informations
           form.submit();
@@ -672,55 +678,91 @@ app.get('/add', requireAdder, ah(async (req, res) => {
         .catch(function (err) { btn.disabled = false; say(''); alert("Le fichier n'a pas pu être envoyé : " + err.message); });
     });
   })();
-  </script>`);
-}));
+  </script>`;
+}
 
-app.post('/add', requireAdder, (req, res, next) => {
-  upload.single('file')(req, res, (err) => {
-    if (err) return res.redirect('/add?err=' + encodeURIComponent(err.code === 'LIMIT_FILE_SIZE' ? 'Fichier trop volumineux (50 Mo max)' : 'Erreur de téléversement'));
-    next();
-  });
-}, checkCsrf, ah(async (req, res) => {
+// Lecture des champs + du fichier envoyé (direct vers Supabase, ou via le serveur en local)
+// Renvoie { error } ou { mod, type, title, year, content, file } (file = { name, key, size } ou null)
+async function readResourceForm(req) {
   const b = req.body;
   const modId = intId(b.module_id);
   const mod = modId && await one('SELECT id FROM modules WHERE id = $1', [modId]);
-  const title = String(b.title || '').trim().slice(0, 150);
-  const content = String(b.content || '').trim().slice(0, 100000);
-  // Fichier déjà envoyé directement à Supabase par le navigateur
-  let direct = null;
+  const out = {
+    mod, type: b.type,
+    title: String(b.title || '').trim().slice(0, 150),
+    year: String(b.year || '').trim().slice(0, 30) || null,
+    content: String(b.content || '').trim().slice(0, 100000) || null,
+    file: null,
+  };
   if (b.file_key) {
     const key = String(b.file_key);
     const name = String(b.file_name || '').slice(0, 200);
     const st = storage.direct && key === req.session.upKey ? await storage.stat(key) : null;
     req.session.upKey = null;
-    if (!st || !name || !ALLOWED_EXT.test(name)) {
-      if (st) await storage.del(key);
-      return res.redirect('/add?err=' + encodeURIComponent("Le fichier envoyé est introuvable. Réessayez."));
-    }
-    if (st.size > MAX_FILE) { await storage.del(key); return res.redirect('/add?err=' + encodeURIComponent('Fichier trop volumineux (50 Mo max)')); }
-    direct = { key, name, size: st.size };
-  }
-  if (!mod || !TYPES[b.type] || !title || (!content && !req.file && !direct)) {
-    if (direct) await storage.del(direct.key);
-    return res.redirect('/add?err=' + encodeURIComponent('Ajoutez un titre et au moins un contenu texte ou un fichier (PDF, Office, ZIP, images, code).'));
-  }
-  if (direct) {
-    const r = await one(`INSERT INTO resources (module_id, type, title, year, content, file_name, file_path, file_size, user_id)
-      VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9) RETURNING id`, [mod.id, b.type, title, String(b.year || '').trim().slice(0, 30) || null,
-      content || null, direct.name, direct.key, direct.size, res.locals.user.id]);
-    return res.redirect('/r/' + r.id);
-  }
-  let key = null;
-  if (req.file && storage.direct) return res.redirect('/add?err=' + encodeURIComponent("Activez JavaScript pour envoyer un fichier."));
-  if (req.file) {
-    key = crypto.randomBytes(16).toString('hex') + path.extname(req.file.originalname).toLowerCase();
+    if (!st || !name || !ALLOWED_EXT.test(name)) { if (st) await storage.del(key); return { error: 'Le fichier envoyé est introuvable. Réessayez.' }; }
+    if (st.size > MAX_FILE) { await storage.del(key); return { error: 'Fichier trop volumineux (50 Mo max)' }; }
+    out.file = { key, name, size: st.size };
+  } else if (req.file) {
+    if (storage.direct) return { error: 'Activez JavaScript pour envoyer un fichier.' };
+    const key = crypto.randomBytes(16).toString('hex') + path.extname(req.file.originalname).toLowerCase();
     try { await storage.put(key, req.file.buffer, mimeOf(req.file.originalname)); }
-    catch (e) { console.error(e); return res.redirect('/add?err=' + encodeURIComponent("Le fichier n'a pas pu être enregistré. Réessayez.")); }
+    catch (e) { console.error(e); return { error: "Le fichier n'a pas pu être enregistré. Réessayez." }; }
+    out.file = { key, name: req.file.originalname, size: req.file.size };
   }
+  if (!mod || !TYPES[out.type] || !out.title) {
+    if (out.file) await storage.del(out.file.key);
+    return { error: 'Choisissez une catégorie, un module et un titre.' };
+  }
+  return out;
+}
+
+const parseUpload = (errUrl) => (req, res, next) => upload.single('file')(req, res, (err) => {
+  if (err) return res.redirect(errUrl(req) + encodeURIComponent(err.code === 'LIMIT_FILE_SIZE' ? 'Fichier trop volumineux (50 Mo max)' : 'Erreur de téléversement'));
+  next();
+});
+
+app.get('/add', requireAdder, ah(async (req, res) => {
+  const mods = await q('SELECT * FROM modules ORDER BY semester, code');
+  await render(res, 'Ajouter', resourceForm(req, res, {
+    r: null, mods, err: req.query.err, selMod: req.query.module || '', selType: TYPES[req.query.type] ? req.query.type : 'resume',
+  }));
+}));
+
+app.post('/add', requireAdder, parseUpload(() => '/add?err='), checkCsrf, ah(async (req, res) => {
+  const f = await readResourceForm(req);
+  if (f.error) return res.redirect('/add?err=' + encodeURIComponent(f.error));
+  if (!f.content && !f.file) return res.redirect('/add?err=' + encodeURIComponent('Ajoutez au moins un contenu texte ou un fichier (PDF, Office, ZIP, images, code).'));
   const r = await one(`INSERT INTO resources (module_id, type, title, year, content, file_name, file_path, file_size, user_id)
-    VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9) RETURNING id`, [mod.id, b.type, title, String(b.year || '').trim().slice(0, 30) || null,
-    content || null, req.file ? req.file.originalname : null, key, req.file ? req.file.size : null, res.locals.user.id]);
+    VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9) RETURNING id`, [f.mod.id, f.type, f.title, f.year, f.content,
+    f.file?.name || null, f.file?.key || null, f.file?.size || null, res.locals.user.id]);
   res.redirect('/r/' + r.id);
+}));
+
+// Modification (administrateur) : catégorie, module, titre, année, contenu, fichier
+app.get('/r/:id/edit', requireAdder, ah(async (req, res) => {
+  const id = intId(req.params.id);
+  const r = id && await one('SELECT * FROM resources WHERE id = $1', [id]);
+  if (!r) return res.status(404), render(res, 'Introuvable', '<div class="card"><h2>Ressource introuvable</h2></div>');
+  const mods = await q('SELECT * FROM modules ORDER BY semester, code');
+  await render(res, 'Modifier', resourceForm(req, res, { r, mods, err: req.query.err, selMod: r.module_id, selType: r.type }));
+}));
+
+app.post('/r/:id/edit', requireAdder, parseUpload((req) => `/r/${intId(req.params.id)}/edit?err=`), checkCsrf, ah(async (req, res) => {
+  const id = intId(req.params.id);
+  const old = id && await one('SELECT * FROM resources WHERE id = $1', [id]);
+  if (!old) return res.status(404), render(res, 'Introuvable', '<div class="card"><h2>Ressource introuvable</h2></div>');
+  const back = (m) => res.redirect(`/r/${id}/edit?err=` + encodeURIComponent(m));
+  const f = await readResourceForm(req);
+  if (f.error) return back(f.error);
+  // Fichier : nouveau > supprimé > inchangé
+  const removing = req.body.remove_file === '1';
+  const file = f.file || (removing ? null : old.file_path ? { name: old.file_name, key: old.file_path, size: old.file_size } : null);
+  if (!f.content && !file) { if (f.file) await storage.del(f.file.key); return back('Gardez au moins un contenu texte ou un fichier.'); }
+  await q(`UPDATE resources SET module_id = $1, type = $2, title = $3, year = $4, content = $5,
+    file_name = $6, file_path = $7, file_size = $8, updated_at = now() WHERE id = $9`,
+    [f.mod.id, f.type, f.title, f.year, f.content, file?.name || null, file?.key || null, file?.size || null, id]);
+  if (old.file_path && old.file_path !== file?.key) await storage.del(old.file_path);
+  res.redirect('/r/' + id);
 }));
 
 // Donne au navigateur une URL signée pour envoyer le fichier directement à Supabase
@@ -751,13 +793,13 @@ app.get('/r/:id', ah(async (req, res) => {
   <article class="card">
     <div class="res-head"><span class="tag big">${icon(t.icon)}${t.label}</span>${r.year ? `<span class="tag light">${icon('calendar')}${esc(r.year)}</span>` : ''}</div>
     <h1>${esc(r.title)}</h1>
-    <div class="author">${avatar(r.fullname)}<span><small>Ajouté par</small><b>${esc(r.fullname || 'Utilisateur supprimé')}</b><small>${fmtDate(r.created_at)}</small></span></div>
+    <div class="author">${avatar(r.fullname)}<span><small>Ajouté par</small><b>${esc(r.fullname || 'Utilisateur supprimé')}</b><small>${fmtDate(r.created_at)}${r.updated_at ? ` · modifié le ${fmtDate(r.updated_at)}` : ''}</small></span></div>
     ${r.content ? `<div class="content">${esc(r.content)}</div>` : ''}
     ${r.file_name ? `<div class="file"><span class="fname">${icon('clip')}<span>${esc(r.file_name)}<small>${fmtSize(r.file_size)}</small></span></span>
       <span>${isPdf || isImg ? `<a class="btn ghost" href="/files/${r.id}?inline=1" target="_blank">${icon('eye')}Ouvrir</a>` : ''}<a class="btn primary" href="/files/${r.id}">${icon('download')}Télécharger</a></span></div>
       ${isImg ? `<img class="preview" src="/files/${r.id}?inline=1" alt="">` : ''}
       ${isPdf ? `<iframe class="preview" src="/files/${r.id}?inline=1"></iframe>` : ''}` : ''}
-    ${canDelete ? `<form method="post" action="/r/${r.id}/delete" onsubmit="return confirm('Supprimer définitivement cette ressource ?')">${csrf(req)}<button class="btn danger">${icon('trash')}Supprimer</button></form>` : ''}
+    ${canAdd(u) || canDelete ? `<div class="resactions">${canAdd(u) ? `<a class="btn" href="/r/${r.id}/edit">${icon('pencil')}Modifier</a>` : ''}${canDelete ? `<form method="post" action="/r/${r.id}/delete" onsubmit="return confirm('Supprimer définitivement cette ressource ?')">${csrf(req)}<button class="btn danger">${icon('trash')}Supprimer</button></form>` : ''}</div>` : ''}
   </article>`);
 }));
 
