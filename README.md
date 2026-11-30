@@ -11,6 +11,7 @@ Réalisé par **Mohamed Afrad**.
 - Ajout de modules et de ressources (texte et/ou fichier jusqu'à 50 Mo) par l'administrateur
 - Notifications (cloche) quand un autre membre ajoute quelque chose
 - Recherche par titre, contenu, module, année ou auteur
+- Page **Membres** : qui est en ligne maintenant, et quand les autres sont passés
 
 ## Lancer en local
 ```

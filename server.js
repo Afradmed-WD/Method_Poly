@@ -114,6 +114,7 @@ async function initDb() {
 
   // Paramètres (mot de passe administrateur) ; seul le compte ADMIN_NAME est administrateur
   await q('CREATE TABLE IF NOT EXISTS settings (k TEXT PRIMARY KEY, v TEXT NOT NULL)');
+  await q('ALTER TABLE users ADD COLUMN IF NOT EXISTS last_seen TIMESTAMPTZ');
   await q('UPDATE users SET is_admin = (ukey = $1) WHERE is_admin <> (ukey = $1)', [ADMIN_KEY]);
 
   const SEED = [
@@ -236,6 +237,7 @@ const ICONS = {
   layers: '<path d="m12 2 10 5-10 5L2 7z"/><path d="m2 17 10 5 10-5"/><path d="m2 12 10 5 10-5"/>',
   bell: '<path d="M6 8a6 6 0 0 1 12 0c0 7 3 9 3 9H3s3-2 3-9"/><path d="M10.3 21a1.94 1.94 0 0 0 3.4 0"/>',
   checks: '<path d="M18 6 7 17l-5-5"/><path d="m22 10-7.5 7.5L13 16"/>',
+  users: '<path d="M16 21v-2a4 4 0 0 0-4-4H6a4 4 0 0 0-4 4v2"/><circle cx="9" cy="7" r="4"/><path d="M22 21v-2a4 4 0 0 0-3-3.87"/><path d="M16 3.13a4 4 0 0 1 0 7.75"/>',
 };
 const icon = (name, cls = '') => `<svg class="i ${cls}" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">${ICONS[name] || ''}</svg>`;
 
@@ -300,8 +302,11 @@ app.use(cookieSession({
 }));
 
 app.use(ah(async (req, res, next) => {
-  res.locals.user = req.session.uid ? await one('SELECT id, fullname, is_admin, notif_seen_id FROM users WHERE id = $1', [req.session.uid]) : null;
+  res.locals.user = req.session.uid ? await one(`SELECT id, fullname, is_admin, notif_seen_id,
+    (last_seen IS NULL OR last_seen < now() - interval '1 minute') AS stale FROM users WHERE id = $1`, [req.session.uid]) : null;
   if (req.session.uid && !res.locals.user) req.session.uid = null;
+  // Dernière activité (au plus une écriture par minute et par utilisateur) : sert à afficher qui est en ligne
+  if (res.locals.user?.stale) await q('UPDATE users SET last_seen = now() WHERE id = $1', [res.locals.user.id]);
   if (!req.session.csrf) req.session.csrf = crypto.randomBytes(16).toString('hex');
   next();
 }));
@@ -381,6 +386,7 @@ ${opts.bare ? '' : `<header class="topbar"><div class="wrap">
   <a class="brand" href="/"><span class="logo">${icon('cap')}</span><span><b>Méthode Polytechnique</b><small>Plateforme de partage</small></span></a>
   <form class="search" action="/search">${icon('search')}<input name="q" placeholder="Rechercher un cours, un TP, un examen…" value="${esc(opts.q || '')}"></form>
   ${u ? `<nav>${canAdd(u) ? `<a class="btn primary" href="/add">${icon('plus')}Ajouter</a>` : ''}
+    <a href="/membres" class="iconbtn" title="Membres">${icon('users')}</a>
     ${bell(req, u, res.locals.notif)}
     <span class="who">${avatar(u.fullname, 'sm')}<span><b>${esc(u.fullname)}</b><small>${u.is_admin ? 'Administrateur' : 'Membre'}</small></span></span>
     <a href="/logout" class="iconbtn" title="Déconnexion">${icon('logout')}</a></nav>` : ''}
@@ -505,11 +511,17 @@ app.post('/login', checkCsrf, ah(async (req, res) => {
     await q('INSERT INTO users (ukey, fullname, is_admin, notif_seen_id) VALUES ($1, $2, $3, $4) ON CONFLICT (ukey) DO NOTHING', [key, isAdmin ? ADMIN_NAME : name, isAdmin, maxId]);
     u = await one('SELECT id FROM users WHERE ukey = $1', [key]);
   }
+  await q('UPDATE users SET last_seen = now() WHERE id = $1', [u.id]);
   req.session.uid = u.id;
   res.redirect(next);
 }));
 
-app.get('/logout', (req, res) => { req.session = null; res.redirect('/login'); });
+app.get('/logout', ah(async (req, res) => {
+  // Déconnexion : n'apparaît plus « en ligne »
+  if (res.locals.user) await q("UPDATE users SET last_seen = now() - interval '10 minutes' WHERE id = $1", [res.locals.user.id]);
+  req.session = null;
+  res.redirect('/login');
+}));
 
 app.use(requireLogin);
 
@@ -520,7 +532,7 @@ app.get('/', ah(async (req, res) => {
   const statMap = Object.fromEntries((await q('SELECT type, COUNT(*)::int AS n FROM resources GROUP BY type')).map((s) => [s.type, s.n]));
   const recent = await q(`SELECT r.*, u.fullname, m.code FROM resources r LEFT JOIN users u ON u.id = r.user_id
     JOIN modules m ON m.id = r.module_id ORDER BY r.id DESC LIMIT 8`);
-  const nUsers = (await one('SELECT COUNT(*)::int AS n FROM users')).n;
+  const { n: nUsers, online: nOnline } = await one(`SELECT COUNT(*)::int AS n, COUNT(*) FILTER (WHERE ${ONLINE_SQL})::int AS online FROM users`);
   const bySem = {};
   for (const m of mods) (bySem[m.semester] ||= []).push(m);
 
@@ -528,7 +540,7 @@ app.get('/', ah(async (req, res) => {
   <section class="hero">
     <div><h1>Bonjour, ${esc(res.locals.user.fullname.split(' ')[0])}</h1>
     <p>Résumés, TP corrigés, examens précédents — tout pour réviser avec la Méthode Polytechnique.</p></div>
-    <div class="hero-meta"><span>${icon('user')}${nUsers} membre${nUsers > 1 ? 's' : ''}</span><span>${icon('layers')}${mods.length} modules</span></div>
+    <div class="hero-meta"><a href="/membres" title="Voir les membres">${icon('user')}${nUsers} membre${nUsers > 1 ? 's' : ''}<i class="dot"></i>${nOnline} en ligne</a><span>${icon('layers')}${mods.length} modules</span></div>
   </section>
   <div class="stats">${Object.entries(TYPES).map(([k, t]) => `<div>${icon(t.icon)}<b>${statMap[k] || 0}</b><small>${t.label}</small></div>`).join('')}</div>
   ${Object.entries(bySem).map(([sem, list]) => `
@@ -795,6 +807,31 @@ app.get('/notifications', ah(async (req, res) => {
     <h2>${icon('bell')}Notifications</h2>
     <p class="muted">${nNew ? `${nNew} nouvelle${nNew > 1 ? 's' : ''} depuis votre dernière visite` : 'Vous êtes à jour'}</p>
     <div class="bell-list">${items.length ? items.map((i) => notifItem(i, seen)).join('') : `<p class="bell-empty">${icon('bell', 'lg')}Aucune notification pour l'instant</p>`}</div>
+  </div>`);
+}));
+
+// ---------- Membres ----------
+// « En ligne » = actif dans les 5 dernières minutes (une page ouverte rafraîchit l'activité toutes les 30 s)
+const ONLINE_SQL = "(last_seen IS NOT NULL AND last_seen > now() - interval '5 minutes')";
+
+app.get('/membres', ah(async (req, res) => {
+  const users = await q(`SELECT u.id, u.fullname, u.is_admin, u.last_seen, u.created_at, ${ONLINE_SQL.replace(/last_seen/g, 'u.last_seen')} AS online,
+      (SELECT COUNT(*)::int FROM resources r WHERE r.user_id = u.id) AS n
+    FROM users u ORDER BY online DESC, u.last_seen DESC NULLS LAST, u.id`);
+  const online = users.filter((u) => u.online);
+  const row = (u) => `<div class="member ${u.online ? 'on' : ''}">
+    <span class="mav">${avatar(u.fullname)}<i class="dot" title="${u.online ? 'En ligne' : 'Hors ligne'}"></i></span>
+    <span class="minfo"><b>${esc(u.fullname)}${u.id === res.locals.user.id ? ' <small class="you">(vous)</small>' : ''}</b>
+      <small>${u.is_admin ? `<span class="tag">${icon('lock')}Administrateur</span>` : 'Membre'}${u.n ? ` · ${u.n} ajout${u.n > 1 ? 's' : ''}` : ''}</small></span>
+    <span class="mstatus">${u.online ? '<b class="live">En ligne</b>' : u.last_seen ? `Vu ${timeAgo(u.last_seen)}` : 'Jamais connecté'}</span>
+  </div>`;
+  await render(res, 'Membres', `
+  <a class="back" href="/">${icon('back')}Accueil</a>
+  <div class="card narrow members">
+    <h2>${icon('user')}Membres</h2>
+    <p class="muted"><b class="live">${online.length} en ligne</b> · ${users.length} membre${users.length > 1 ? 's' : ''} au total</p>
+    ${online.length ? `<h3 class="mgroup">En ligne maintenant</h3>${online.map(row).join('')}` : ''}
+    ${users.length > online.length ? `<h3 class="mgroup">Hors ligne</h3>${users.filter((u) => !u.online).map(row).join('')}` : ''}
   </div>`);
 }));
 
