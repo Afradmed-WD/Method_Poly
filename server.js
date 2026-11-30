@@ -15,6 +15,20 @@ const PORT = process.env.PORT || 3000;
 const NAME_RE = /^[\p{L}\p{N}][\p{L}\p{N} ._-]{1,29}$/u;
 const cleanName = (s) => String(s || '').normalize('NFC').trim().replace(/\s+/g, ' ');
 const userKey = (s) => cleanName(s).toLowerCase(); // « Mohamed Afrad » et « mohamed afrad » = même compte
+
+// Seul ce compte peut ajouter des ressources et des modules ; il est protégé par un mot de passe
+const ADMIN_NAME = process.env.ADMIN_USERNAME || 'afradmed-WD';
+const ADMIN_KEY = userKey(ADMIN_NAME);
+const hashPw = (pw) => {
+  const salt = crypto.randomBytes(16).toString('hex');
+  return salt + ':' + crypto.scryptSync(pw, salt, 64).toString('hex');
+};
+const checkPw = (pw, stored) => {
+  const [salt, h] = String(stored || '').split(':');
+  if (!salt || !h) return false;
+  const a = crypto.scryptSync(pw, salt, 64), b = Buffer.from(h, 'hex');
+  return a.length === b.length && crypto.timingSafeEqual(a, b);
+};
 const MAX_FILE = 50 * 1024 * 1024;
 const DATA_DIR = process.env.DATA_DIR || path.join(__dirname, 'data');
 
@@ -39,6 +53,7 @@ function sessionSecret() {
 let pool;
 const q = async (sql, params = []) => (await pool.query(sql, params)).rows;
 const one = async (sql, params) => (await q(sql, params))[0];
+const getSetting = async (k) => (await one('SELECT v FROM settings WHERE k = $1', [k]))?.v || null;
 
 async function initDb() {
   if (process.env.DATABASE_URL) {
@@ -96,6 +111,10 @@ async function initDb() {
     await q('UPDATE users SET ukey = $1 WHERE id = $2', [key, u.id]);
   }
   await q('CREATE UNIQUE INDEX IF NOT EXISTS users_ukey ON users(ukey)');
+
+  // Paramètres (mot de passe administrateur) ; seul le compte ADMIN_NAME est administrateur
+  await q('CREATE TABLE IF NOT EXISTS settings (k TEXT PRIMARY KEY, v TEXT NOT NULL)');
+  await q('UPDATE users SET is_admin = (ukey = $1) WHERE is_admin <> (ukey = $1)', [ADMIN_KEY]);
 
   const SEED = [
     ['INF4011', 'Qualité du logiciel', 4],
@@ -291,6 +310,13 @@ function requireLogin(req, res, next) {
   if (!res.locals.user) return res.redirect('/login?next=' + encodeURIComponent(req.originalUrl));
   next();
 }
+// Seul l'administrateur peut ajouter (ressources, modules, fichiers)
+const canAdd = (u) => !!(u && u.is_admin);
+function requireAdder(req, res, next) {
+  if (canAdd(res.locals.user)) return next();
+  if (req.path === '/upload-url') return res.status(403).json({ error: 'Ajout réservé à ' + ADMIN_NAME });
+  res.status(403).send(page(res, 'Accès réservé', `<div class="card narrow"><h2>${icon('lock')}Accès réservé</h2><p class="muted">Seul <b>${esc(ADMIN_NAME)}</b> peut ajouter des ressources et des modules. Vous pouvez consulter et télécharger tout le contenu.</p><a class="btn primary" href="/">Retour à l'accueil</a></div>`));
+}
 function checkCsrf(req, res, next) {
   if (!req.body || req.body._csrf !== req.session.csrf) return res.status(403).send(page(res, 'Erreur', '<div class="card"><h2>Session expirée</h2><p>Rechargez la page et réessayez.</p></div>'));
   next();
@@ -354,7 +380,7 @@ function page(res, title, body, opts = {}) {
 ${opts.bare ? '' : `<header class="topbar"><div class="wrap">
   <a class="brand" href="/"><span class="logo">${icon('cap')}</span><span><b>Méthode Polytechnique</b><small>Plateforme de partage</small></span></a>
   <form class="search" action="/search">${icon('search')}<input name="q" placeholder="Rechercher un cours, un TP, un examen…" value="${esc(opts.q || '')}"></form>
-  ${u ? `<nav><a class="btn primary" href="/add">${icon('plus')}Ajouter</a>
+  ${u ? `<nav>${canAdd(u) ? `<a class="btn primary" href="/add">${icon('plus')}Ajouter</a>` : ''}
     ${bell(req, u, res.locals.notif)}
     <span class="who">${avatar(u.fullname, 'sm')}<span><b>${esc(u.fullname)}</b><small>${u.is_admin ? 'Administrateur' : 'Membre'}</small></span></span>
     <a href="/logout" class="iconbtn" title="Déconnexion">${icon('logout')}</a></nav>` : ''}
@@ -404,10 +430,32 @@ function resourceRow(r) {
 }
 
 // ---------- Authentification ----------
-app.get('/login', (req, res) => {
+app.get('/login', ah(async (req, res) => {
   if (res.locals.user) return res.redirect('/');
   const err = req.query.err ? `<p class="error">${esc(req.query.err)}</p>` : '';
   const next = esc(req.query.next || '/');
+  // Étape mot de passe : uniquement pour le compte administrateur
+  const adminStep = req.query.admin === '1';
+  const hasPw = adminStep && !!(await getSetting('admin_pw'));
+  const form = adminStep ? `
+      <form method="post" action="/login">
+        <h2>${icon('lock')}${esc(ADMIN_NAME)}</h2>
+        <p class="muted">${hasPw ? 'Ce compte est protégé. Entrez le mot de passe administrateur.' : 'Première connexion : choisissez le mot de passe qui protégera ce compte (8 caractères min.).'}</p>
+        ${err}
+        ${csrf(req)}<input type="hidden" name="next" value="${next}"><input type="hidden" name="username" value="${esc(ADMIN_NAME)}">
+        <label>Mot de passe<span class="field">${icon('lock')}<input name="password" type="password" required ${hasPw ? '' : 'minlength="8"'} autocomplete="${hasPw ? 'current-password' : 'new-password'}" autofocus></span></label>
+        ${hasPw ? '' : `<label>Confirmer le mot de passe<span class="field">${icon('lock')}<input name="password2" type="password" required minlength="8" autocomplete="new-password"></span></label>`}
+        <button class="btn primary full">${hasPw ? 'Entrer' : 'Créer le mot de passe et entrer'}</button>
+        <p class="switch"><a href="/login">← Ce n'est pas moi</a></p>
+      </form>` : `
+      <form method="post" action="/login">
+        <h2>Bienvenue</h2><p class="muted">Entrez votre nom d'utilisateur pour accéder au site.</p>
+        ${err}
+        ${csrf(req)}<input type="hidden" name="next" value="${next}">
+        <label>Nom d'utilisateur<span class="field">${icon('user')}<input name="username" required minlength="2" maxlength="30" autocomplete="username" autofocus placeholder="Ex : Mohamed Afrad"></span></label>
+        <button class="btn primary full">Entrer</button>
+        <p class="switch">Première visite ? Votre compte est créé automatiquement avec ce nom.</p>
+      </form>`;
   res.send(page(res, 'Connexion', `
   <div class="auth">
     <div class="auth-hero">
@@ -421,18 +469,10 @@ app.get('/login', (req, res) => {
         <li>${icon('pin')}<span><b>Consignes & tests</b><small>Tout au même endroit</small></span></li>
       </ul>
     </div>
-    <div class="auth-panel card">
-      <form method="post" action="/login">
-        <h2>Bienvenue</h2><p class="muted">Entrez votre nom d'utilisateur pour accéder au site.</p>
-        ${err}
-        ${csrf(req)}<input type="hidden" name="next" value="${next}">
-        <label>Nom d'utilisateur<span class="field">${icon('user')}<input name="username" required minlength="2" maxlength="30" autocomplete="username" autofocus placeholder="Ex : Mohamed Afrad"></span></label>
-        <button class="btn primary full">Entrer</button>
-        <p class="switch">Première visite ? Votre compte est créé automatiquement avec ce nom.</p>
-      </form>
+    <div class="auth-panel card">${form}
     </div>
   </div>`, { bare: true }));
-});
+}));
 
 const safeNext = (n) => (typeof n === 'string' && n.startsWith('/') && !n.startsWith('//') ? n : '/');
 
@@ -443,11 +483,26 @@ app.post('/login', checkCsrf, ah(async (req, res) => {
   if (!NAME_RE.test(name))
     return res.redirect('/login?next=' + encodeURIComponent(next) + '&err=' + encodeURIComponent("Nom invalide : 2 à 30 caractères (lettres, chiffres, espace, . _ -)"));
   const key = userKey(name);
+  const isAdmin = key === ADMIN_KEY;
+  // Le compte administrateur (seul à pouvoir ajouter) exige un mot de passe
+  if (isAdmin) {
+    const back = (m) => res.redirect('/login?admin=1&next=' + encodeURIComponent(next) + (m ? '&err=' + encodeURIComponent(m) : ''));
+    const pw = String(req.body.password || '');
+    if (!pw) return back();
+    const stored = await getSetting('admin_pw');
+    if (stored) {
+      if (!checkPw(pw, stored)) { await new Promise((r) => setTimeout(r, 800)); return back('Mot de passe incorrect'); }
+    } else {
+      if (pw.length < 8) return back('Le mot de passe doit contenir au moins 8 caractères');
+      if (pw !== String(req.body.password2 || '')) return back('Les deux mots de passe ne correspondent pas');
+      await q('INSERT INTO settings (k, v) VALUES ($1, $2) ON CONFLICT (k) DO NOTHING', ['admin_pw', hashPw(pw)]);
+      if (!checkPw(pw, await getSetting('admin_pw'))) return back('Mot de passe déjà défini : entrez-le');
+    }
+  }
   let u = await one('SELECT id FROM users WHERE ukey = $1', [key]);
   if (!u) {
-    const isFirst = (await one('SELECT COUNT(*)::int AS n FROM users')).n === 0;
     const maxId = (await one('SELECT COALESCE(MAX(id), 0)::int AS m FROM resources')).m;
-    await q('INSERT INTO users (ukey, fullname, is_admin, notif_seen_id) VALUES ($1, $2, $3, $4) ON CONFLICT (ukey) DO NOTHING', [key, name, isFirst, maxId]);
+    await q('INSERT INTO users (ukey, fullname, is_admin, notif_seen_id) VALUES ($1, $2, $3, $4) ON CONFLICT (ukey) DO NOTHING', [key, isAdmin ? ADMIN_NAME : name, isAdmin, maxId]);
     u = await one('SELECT id FROM users WHERE ukey = $1', [key]);
   }
   req.session.uid = u.id;
@@ -482,15 +537,15 @@ app.get('/', ah(async (req, res) => {
     <span class="mod-top"><span class="code">${esc(m.code)}</span>${m.credits ? `<span class="cr">${m.credits} crédits</span>` : ''}</span>
     <b>${esc(m.name)}</b>
     <small>${icon('layers')}${m.n} ressource${m.n > 1 ? 's' : ''}</small></a>`).join('')}
-    <a class="mod add" href="/modules/new">${icon('plus', 'lg')}<b>Ajouter un module</b><small>Nouveau cours ou semestre</small></a>
+    ${canAdd(res.locals.user) ? `<a class="mod add" href="/modules/new">${icon('plus', 'lg')}<b>Ajouter un module</b><small>Nouveau cours ou semestre</small></a>` : ''}
   </div>`).join('')}
   <h2 class="section">${icon('clock')}Derniers ajouts</h2>
-  <div class="list">${recent.length ? recent.map(resourceRow).join('') : `<p class="empty">${icon('folder', 'lg')}Aucune ressource pour le moment.<br><a href="/add">Soyez le premier à ajouter quelque chose</a></p>`}</div>
+  <div class="list">${recent.length ? recent.map(resourceRow).join('') : `<p class="empty">${icon('folder', 'lg')}Aucune ressource pour le moment.${canAdd(res.locals.user) ? '<br><a href="/add">Ajouter la première ressource</a>' : ''}</p>`}</div>
   `);
 }));
 
 // ---------- Modules ----------
-app.get('/modules/new', ah(async (req, res) => {
+app.get('/modules/new', requireAdder, ah(async (req, res) => {
   await render(res, 'Nouveau module', `
   <a class="back" href="/">${icon('back')}Tous les modules</a>
   <form method="post" action="/modules" class="card narrow">
@@ -503,7 +558,7 @@ app.get('/modules/new', ah(async (req, res) => {
   </form>`);
 }));
 
-app.post('/modules', checkCsrf, ah(async (req, res) => {
+app.post('/modules', requireAdder, checkCsrf, ah(async (req, res) => {
   const code = String(req.body.code || '').trim().toUpperCase().slice(0, 15);
   const name = String(req.body.name || '').trim().slice(0, 100);
   const semester = String(req.body.semester || '').trim().slice(0, 30) || 'Semestre 7';
@@ -531,15 +586,15 @@ app.get('/m/:id', ah(async (req, res) => {
   <a class="back" href="/">${icon('back')}Tous les modules</a>
   <div class="mod-head" style="--c:${modColor(m.code)}"><div><span class="code">${esc(m.code)}</span><h1>${esc(m.name)}</h1>
     <p>${esc(m.semester)}${m.credits ? ' · ' + m.credits + ' crédits' : ''}${m.creator ? ` · ajouté par <b>${esc(m.creator)}</b>` : ''}</p></div>
-    <a class="btn primary" href="/add?module=${m.id}${type ? '&type=' + type : ''}">${icon('plus')}Ajouter à ce module</a></div>
+    ${canAdd(res.locals.user) ? `<a class="btn primary" href="/add?module=${m.id}${type ? '&type=' + type : ''}">${icon('plus')}Ajouter à ce module</a>` : ''}</div>
   <div class="tabs"><a href="/m/${m.id}" class="${!type ? 'on' : ''}">${icon('layers')}Tout <i>${total}</i></a>
     ${Object.entries(TYPES).map(([k, t]) => `<a href="/m/${m.id}?type=${k}" class="${type === k ? 'on' : ''}">${icon(t.icon)}${t.label} <i>${counts[k] || 0}</i></a>`).join('')}</div>
-  <div class="list">${rows.length ? rows.map(resourceRow).join('') : `<p class="empty">${icon('folder', 'lg')}Rien ici pour l'instant.<br><a href="/add?module=${m.id}${type ? '&type=' + type : ''}">Ajoutez la première ressource</a></p>`}</div>
+  <div class="list">${rows.length ? rows.map(resourceRow).join('') : `<p class="empty">${icon('folder', 'lg')}Rien ici pour l'instant.${canAdd(res.locals.user) ? `<br><a href="/add?module=${m.id}${type ? '&type=' + type : ''}">Ajoutez la première ressource</a>` : ''}</p>`}</div>
   `);
 }));
 
 // ---------- Ressources ----------
-app.get('/add', ah(async (req, res) => {
+app.get('/add', requireAdder, ah(async (req, res) => {
   const mods = await q('SELECT * FROM modules ORDER BY semester, code');
   const selMod = String(req.query.module || '');
   const selType = TYPES[req.query.type] ? req.query.type : 'resume';
@@ -602,7 +657,7 @@ app.get('/add', ah(async (req, res) => {
   </script>`);
 }));
 
-app.post('/add', (req, res, next) => {
+app.post('/add', requireAdder, (req, res, next) => {
   upload.single('file')(req, res, (err) => {
     if (err) return res.redirect('/add?err=' + encodeURIComponent(err.code === 'LIMIT_FILE_SIZE' ? 'Fichier trop volumineux (50 Mo max)' : 'Erreur de téléversement'));
     next();
@@ -651,7 +706,7 @@ app.post('/add', (req, res, next) => {
 }));
 
 // Donne au navigateur une URL signée pour envoyer le fichier directement à Supabase
-app.post('/upload-url', checkCsrf, ah(async (req, res) => {
+app.post('/upload-url', requireAdder, checkCsrf, ah(async (req, res) => {
   if (!storage.direct) return res.status(400).json({ error: 'Envoi direct non disponible' });
   const name = String(req.body.name || '');
   const size = Number(req.body.size);
