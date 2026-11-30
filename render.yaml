@@ -1,0 +1,21 @@
+# Déploiement gratuit sur Render (Blueprint).
+# Render demandera les 3 valeurs Supabase au moment de la création.
+services:
+  - type: web
+    name: methode-polytechnique
+    runtime: node
+    plan: free
+    buildCommand: npm install
+    startCommand: npm start
+    healthCheckPath: /healthz
+    envVars:
+      - key: NODE_VERSION
+        value: "22"
+      - key: SESSION_SECRET
+        generateValue: true
+      - key: DATABASE_URL
+        sync: false
+      - key: SUPABASE_URL
+        sync: false
+      - key: SUPABASE_SERVICE_KEY
+        sync: false

@@ -1,5 +1,8 @@
 // Méthode Polytechnique — plateforme de partage
-// Cours, résumés, TP + solutions, exercices, examens précédents, consignes.
+// Cours, résumés, TP + solutions, tests, examens précédents, consignes.
+//
+// En ligne (Render) : base Postgres Supabase (DATABASE_URL) + fichiers dans Supabase Storage.
+// En local : Postgres embarqué (PGlite) dans data/pgdata + fichiers dans data/uploads.
 const express = require('express');
 const cookieSession = require('cookie-session');
 const multer = require('multer');
@@ -7,77 +10,147 @@ const bcrypt = require('bcryptjs');
 const crypto = require('crypto');
 const fs = require('fs');
 const path = require('path');
-const { DatabaseSync } = require('node:sqlite');
+const { Readable } = require('stream');
 
 const PORT = process.env.PORT || 3000;
 const EMAIL_DOMAIN = 'e-polytechnique.ma';
 const EMAIL_RE = /^[a-z0-9._%+-]+@e-polytechnique\.ma$/;
-// En ligne : DATA_DIR doit pointer vers un disque persistant (ex. /data sur Railway)
+const MAX_FILE = 50 * 1024 * 1024;
 const DATA_DIR = process.env.DATA_DIR || path.join(__dirname, 'data');
-const UPLOAD_DIR = path.join(DATA_DIR, 'uploads');
-fs.mkdirSync(UPLOAD_DIR, { recursive: true });
 
 // ---------- Secret de session ----------
-const secretFile = path.join(DATA_DIR, 'secret.key');
-if (!fs.existsSync(secretFile)) fs.writeFileSync(secretFile, crypto.randomBytes(32).toString('hex'));
-const SECRET = process.env.SESSION_SECRET || fs.readFileSync(secretFile, 'utf8');
+function sessionSecret() {
+  if (process.env.SESSION_SECRET) return process.env.SESSION_SECRET;
+  if (process.env.RENDER) {
+    console.warn('⚠ SESSION_SECRET manquant : les sessions seront perdues à chaque redémarrage.');
+    return crypto.randomBytes(32).toString('hex');
+  }
+  fs.mkdirSync(DATA_DIR, { recursive: true });
+  const f = path.join(DATA_DIR, 'secret.key');
+  if (!fs.existsSync(f)) fs.writeFileSync(f, crypto.randomBytes(32).toString('hex'));
+  return fs.readFileSync(f, 'utf8');
+}
 
 // ---------- Base de données ----------
-const db = new DatabaseSync(path.join(DATA_DIR, 'afrad-drop.db'));
-db.exec(`
-  PRAGMA foreign_keys = ON;
-  CREATE TABLE IF NOT EXISTS users (
-    id INTEGER PRIMARY KEY AUTOINCREMENT,
-    username TEXT UNIQUE NOT NULL,
-    fullname TEXT NOT NULL,
-    password_hash TEXT NOT NULL,
-    is_admin INTEGER NOT NULL DEFAULT 0,
-    created_at TEXT NOT NULL DEFAULT (datetime('now'))
-  );
-  CREATE TABLE IF NOT EXISTS modules (
-    id INTEGER PRIMARY KEY AUTOINCREMENT,
-    code TEXT UNIQUE NOT NULL,
-    name TEXT NOT NULL,
-    semester TEXT NOT NULL,
-    credits INTEGER,
-    created_by INTEGER REFERENCES users(id) ON DELETE SET NULL
-  );
-  CREATE TABLE IF NOT EXISTS resources (
-    id INTEGER PRIMARY KEY AUTOINCREMENT,
-    module_id INTEGER NOT NULL REFERENCES modules(id) ON DELETE CASCADE,
-    type TEXT NOT NULL,
-    title TEXT NOT NULL,
-    year TEXT,
-    content TEXT,
-    file_name TEXT,
-    file_path TEXT,
-    file_size INTEGER,
-    user_id INTEGER REFERENCES users(id) ON DELETE SET NULL,
-    created_at TEXT NOT NULL DEFAULT (datetime('now'))
-  );
-`);
-// Migration : connexion par email
-if (!db.prepare('PRAGMA table_info(users)').all().some((c) => c.name === 'email')) {
-  db.exec('ALTER TABLE users ADD COLUMN email TEXT');
-  db.exec('CREATE UNIQUE INDEX IF NOT EXISTS users_email ON users(email)');
-}
-// Migration : notifications (dernier id de ressource vu par l'utilisateur)
-if (!db.prepare('PRAGMA table_info(users)').all().some((c) => c.name === 'notif_seen_id')) {
-  db.exec('ALTER TABLE users ADD COLUMN notif_seen_id INTEGER NOT NULL DEFAULT 0');
+let pool;
+const q = async (sql, params = []) => (await pool.query(sql, params)).rows;
+const one = async (sql, params) => (await q(sql, params))[0];
+
+async function initDb() {
+  if (process.env.DATABASE_URL) {
+    const { Pool } = require('pg');
+    const local = /@(localhost|127\.0\.0\.1)[:/]/.test(process.env.DATABASE_URL);
+    pool = new Pool({ connectionString: process.env.DATABASE_URL, ssl: local ? false : { rejectUnauthorized: false }, max: 5 });
+    console.log('Base de données : Postgres distant');
+  } else {
+    const { PGlite } = await import('@electric-sql/pglite');
+    fs.mkdirSync(DATA_DIR, { recursive: true });
+    pool = new PGlite(path.join(DATA_DIR, 'pgdata'));
+    console.log('Base de données : Postgres local (data/pgdata)');
+  }
+  const schema = [
+    `CREATE TABLE IF NOT EXISTS users (
+      id SERIAL PRIMARY KEY,
+      email TEXT UNIQUE NOT NULL,
+      fullname TEXT NOT NULL,
+      password_hash TEXT NOT NULL,
+      is_admin BOOLEAN NOT NULL DEFAULT FALSE,
+      notif_seen_id INTEGER NOT NULL DEFAULT 0,
+      created_at TIMESTAMPTZ NOT NULL DEFAULT now())`,
+    `CREATE TABLE IF NOT EXISTS modules (
+      id SERIAL PRIMARY KEY,
+      code TEXT UNIQUE NOT NULL,
+      name TEXT NOT NULL,
+      semester TEXT NOT NULL,
+      credits INTEGER,
+      created_by INTEGER REFERENCES users(id) ON DELETE SET NULL)`,
+    `CREATE TABLE IF NOT EXISTS resources (
+      id SERIAL PRIMARY KEY,
+      module_id INTEGER NOT NULL REFERENCES modules(id) ON DELETE CASCADE,
+      type TEXT NOT NULL,
+      title TEXT NOT NULL,
+      year TEXT,
+      content TEXT,
+      file_name TEXT,
+      file_path TEXT,
+      file_size INTEGER,
+      user_id INTEGER REFERENCES users(id) ON DELETE SET NULL,
+      created_at TIMESTAMPTZ NOT NULL DEFAULT now())`,
+    'CREATE INDEX IF NOT EXISTS resources_module ON resources(module_id)',
+  ];
+  for (const s of schema) await q(s);
+  const SEED = [
+    ['INF4011', 'Qualité du logiciel', 4],
+    ['INF4021', 'Base de données NoSQL', 4],
+    ['INF4041', 'Technologies Web avancées', 4],
+    ['INF4051', 'Technologies mobile sous Android', 4],
+    ['INF4031', 'Réseaux et Télécoms', 4],
+    ['LAG4011', 'Anglais 5 : Parcours personnalisé', 2],
+    ['LAG4012', 'Français 5 : Parcours personnalisé', 2],
+    ['SKL4011', 'Intelligence Artificielle', null],
+  ];
+  for (const [code, name, cr] of SEED)
+    await q('INSERT INTO modules (code, name, semester, credits) VALUES ($1, $2, $3, $4) ON CONFLICT (code) DO NOTHING', [code, name, 'Semestre 7', cr]);
 }
 
-const SEED = [
-  ['INF4011', 'Qualité du logiciel', 4],
-  ['INF4021', 'Base de données NoSQL', 4],
-  ['INF4041', 'Technologies Web avancées', 4],
-  ['INF4051', 'Technologies mobile sous Android', 4],
-  ['INF4031', 'Réseaux et Télécoms', 4],
-  ['LAG4011', 'Anglais 5 : Parcours personnalisé', 2],
-  ['LAG4012', 'Français 5 : Parcours personnalisé', 2],
-  ['SKL4011', 'Intelligence Artificielle', null],
-];
-const insMod = db.prepare('INSERT OR IGNORE INTO modules (code, name, semester, credits) VALUES (?, ?, ?, ?)');
-for (const [code, name, cr] of SEED) insMod.run(code, name, 'Semestre 7', cr);
+// ---------- Stockage des fichiers ----------
+const SB_URL = (process.env.SUPABASE_URL || '').replace(/\/+$/, '');
+const SB_KEY = process.env.SUPABASE_SERVICE_KEY || '';
+const BUCKET = process.env.SUPABASE_BUCKET || 'fichiers';
+const UPLOAD_DIR = path.join(DATA_DIR, 'uploads');
+
+function sbHeaders(extra = {}) {
+  const h = { apikey: SB_KEY, ...extra };
+  if (SB_KEY.startsWith('eyJ')) h.Authorization = 'Bearer ' + SB_KEY; // ancienne clé service_role (JWT)
+  return h;
+}
+
+const storage = SB_URL && SB_KEY ? {
+  name: 'Supabase Storage',
+  async init() {
+    const r = await fetch(`${SB_URL}/storage/v1/bucket/${BUCKET}`, { headers: sbHeaders() });
+    if (r.ok) return;
+    const c = await fetch(`${SB_URL}/storage/v1/bucket`, {
+      method: 'POST', headers: sbHeaders({ 'Content-Type': 'application/json' }),
+      body: JSON.stringify({ id: BUCKET, name: BUCKET, public: false }),
+    });
+    if (!c.ok) throw new Error(`Impossible de créer le bucket "${BUCKET}" : ${c.status} ${await c.text()}`);
+    console.log(`Bucket "${BUCKET}" créé dans Supabase Storage`);
+  },
+  async put(key, buffer, type) {
+    const r = await fetch(`${SB_URL}/storage/v1/object/${BUCKET}/${key}`, {
+      method: 'POST', headers: sbHeaders({ 'Content-Type': type || 'application/octet-stream', 'x-upsert': 'false' }), body: buffer,
+    });
+    if (!r.ok) throw new Error(`Upload Supabase échoué : ${r.status} ${await r.text()}`);
+  },
+  async send(res, key) {
+    const r = await fetch(`${SB_URL}/storage/v1/object/${BUCKET}/${key}`, { headers: sbHeaders() });
+    if (!r.ok) return res.sendStatus(404);
+    if (r.headers.get('content-length')) res.setHeader('Content-Length', r.headers.get('content-length'));
+    Readable.fromWeb(r.body).pipe(res);
+  },
+  async del(key) {
+    await fetch(`${SB_URL}/storage/v1/object/${BUCKET}`, {
+      method: 'DELETE', headers: sbHeaders({ 'Content-Type': 'application/json' }), body: JSON.stringify({ prefixes: [key] }),
+    }).catch(() => {});
+  },
+} : {
+  name: 'disque local (data/uploads)',
+  async init() { fs.mkdirSync(UPLOAD_DIR, { recursive: true }); },
+  async put(key, buffer) { await fs.promises.writeFile(path.join(UPLOAD_DIR, key), buffer); },
+  async send(res, key) {
+    const full = path.join(UPLOAD_DIR, path.basename(key));
+    if (!fs.existsSync(full)) return res.sendStatus(404);
+    fs.createReadStream(full).pipe(res);
+  },
+  async del(key) { fs.promises.unlink(path.join(UPLOAD_DIR, path.basename(key))).catch(() => {}); },
+};
+
+const MIME = {
+  '.pdf': 'application/pdf', '.png': 'image/png', '.jpg': 'image/jpeg', '.jpeg': 'image/jpeg', '.gif': 'image/gif', '.webp': 'image/webp',
+  '.zip': 'application/zip', '.txt': 'text/plain; charset=utf-8', '.md': 'text/markdown; charset=utf-8',
+};
+const mimeOf = (name) => MIME[path.extname(name).toLowerCase()] || 'application/octet-stream';
 
 // ---------- Icônes (SVG trait, style Lucide) ----------
 const ICONS = {
@@ -128,29 +201,32 @@ const MOD_COLORS = {
 const PALETTE = ['#2563eb', '#16a34a', '#ea580c', '#7c3aed', '#0d9488', '#dc2626', '#db2777', '#ca8a04', '#0891b2', '#4f46e5', '#65a30d', '#c2410c'];
 const modColor = (code) => MOD_COLORS[code] || PALETTE[[...String(code)].reduce((h, c) => (h * 31 + c.charCodeAt(0)) >>> 0, 7) % PALETTE.length];
 
-// ---------- Uploads ----------
+// ---------- Uploads (en mémoire, puis envoyés au stockage) ----------
 const ALLOWED_EXT = /\.(pdf|docx?|pptx?|xlsx?|txt|md|zip|rar|7z|png|jpe?g|gif|webp|java|py|js|ts|c|cpp|h|sql|html|css|ipynb|kt|xml|json)$/i;
 const upload = multer({
-  storage: multer.diskStorage({
-    destination: UPLOAD_DIR,
-    filename: (req, file, cb) => cb(null, crypto.randomBytes(16).toString('hex') + path.extname(file.originalname).toLowerCase()),
-  }),
-  limits: { fileSize: 50 * 1024 * 1024 },
+  storage: multer.memoryStorage(),
+  limits: { fileSize: MAX_FILE },
   fileFilter: (req, file, cb) => cb(null, ALLOWED_EXT.test(file.originalname)),
 });
 
 // ---------- App ----------
 const app = express();
+const ah = (fn) => (req, res, next) => Promise.resolve(fn(req, res, next)).catch(next);
+app.set('trust proxy', 1);
 app.use(express.urlencoded({ extended: false }));
 app.use('/static', express.static(path.join(__dirname, 'public')));
-app.use(cookieSession({ name: 'mp', keys: [SECRET], maxAge: 30 * 24 * 3600 * 1000, sameSite: 'lax', httpOnly: true }));
+app.get('/healthz', (req, res) => res.send('ok'));
+app.use(cookieSession({
+  name: 'mp', keys: [sessionSecret()], maxAge: 30 * 24 * 3600 * 1000, sameSite: 'lax', httpOnly: true,
+  secure: process.env.RENDER === 'true',
+}));
 
-app.use((req, res, next) => {
-  res.locals.user = req.session.uid ? db.prepare('SELECT id, email, fullname, is_admin, notif_seen_id FROM users WHERE id = ? AND email IS NOT NULL').get(req.session.uid) : null;
+app.use(ah(async (req, res, next) => {
+  res.locals.user = req.session.uid ? await one('SELECT id, email, fullname, is_admin, notif_seen_id FROM users WHERE id = $1', [req.session.uid]) : null;
   if (req.session.uid && !res.locals.user) req.session.uid = null;
   if (!req.session.csrf) req.session.csrf = crypto.randomBytes(16).toString('hex');
   next();
-});
+}));
 
 function requireLogin(req, res, next) {
   if (!res.locals.user) return res.redirect('/login?next=' + encodeURIComponent(req.originalUrl));
@@ -164,21 +240,21 @@ function checkCsrf(req, res, next) {
 // ---------- Helpers HTML ----------
 const esc = (s) => String(s ?? '').replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
 const fmtSize = (b) => (b == null ? '' : b < 1024 * 1024 ? Math.max(1, Math.round(b / 1024)) + ' Ko' : (b / 1048576).toFixed(1) + ' Mo');
-const fmtDate = (d) => new Date(d.replace(' ', 'T') + 'Z').toLocaleDateString('fr-FR', { day: '2-digit', month: 'short', year: 'numeric' });
+const fmtDate = (d) => new Date(d).toLocaleDateString('fr-FR', { day: '2-digit', month: 'short', year: 'numeric', timeZone: 'Africa/Casablanca' });
 const initials = (n) => String(n || '?').trim().split(/\s+/).slice(0, 2).map((w) => w[0]).join('').toUpperCase();
 const avatar = (n, cls = '') => `<span class="avatar ${cls}">${esc(initials(n))}</span>`;
 const csrf = (req) => `<input type="hidden" name="_csrf" value="${esc(req.session.csrf)}">`;
 
 // ---------- Notifications ----------
 // Une notification = une ressource ajoutée par un autre membre. Non lue si son id > notif_seen_id.
-const unreadCount = (u) => db.prepare('SELECT COUNT(*) AS n FROM resources WHERE id > ? AND (user_id IS NULL OR user_id != ?)').get(u.notif_seen_id, u.id).n;
-const notifList = (u, limit) => db.prepare(`SELECT r.id, r.type, r.title, r.created_at, u.fullname, m.code, m.name AS module_name
+const unreadCount = async (u) => (await one('SELECT COUNT(*)::int AS n FROM resources WHERE id > $1 AND (user_id IS NULL OR user_id <> $2)', [u.notif_seen_id, u.id])).n;
+const notifList = (u, limit) => q(`SELECT r.id, r.type, r.title, r.created_at, u.fullname, m.code
   FROM resources r LEFT JOIN users u ON u.id = r.user_id JOIN modules m ON m.id = r.module_id
-  WHERE r.user_id IS NULL OR r.user_id != ? ORDER BY r.id DESC LIMIT ?`).all(u.id, limit);
-const markAllRead = (u) => db.prepare('UPDATE users SET notif_seen_id = (SELECT COALESCE(MAX(id), 0) FROM resources) WHERE id = ?').run(u.id);
+  WHERE r.user_id IS NULL OR r.user_id <> $1 ORDER BY r.id DESC LIMIT $2`, [u.id, limit]);
+const markAllRead = (u) => q('UPDATE users SET notif_seen_id = (SELECT COALESCE(MAX(id), 0) FROM resources) WHERE id = $1', [u.id]);
 
 function timeAgo(d) {
-  const s = Math.max(0, (Date.now() - new Date(d.replace(' ', 'T') + 'Z').getTime()) / 1000);
+  const s = Math.max(0, (Date.now() - new Date(d).getTime()) / 1000);
   if (s < 60) return "à l'instant";
   if (s < 3600) return `il y a ${Math.floor(s / 60)} min`;
   if (s < 86400) return `il y a ${Math.floor(s / 3600)} h`;
@@ -192,9 +268,8 @@ function notifItem(n, seenId) {
     <span><span class="ntext"><b>${esc(n.fullname || 'Un membre')}</b> a ajouté ${esc(t.label.toLowerCase())} <b>${esc(n.title)}</b></span>
     <small>${icon(t.icon)}${esc(n.code)} · ${timeAgo(n.created_at)}</small></span></a>`;
 }
-function bell(req, u) {
-  const n = unreadCount(u);
-  const items = notifList(u, 8);
+function bell(req, u, notif) {
+  const { count: n, items } = notif || { count: 0, items: [] };
   return `<details class="bell" id="bell">
     <summary class="iconbtn" title="Notifications" aria-label="Notifications">${icon('bell')}<span class="badge" id="bell-count" ${n ? '' : 'hidden'}>${n > 99 ? '99+' : n}</span></summary>
     <div class="bell-panel">
@@ -221,7 +296,7 @@ ${opts.bare ? '' : `<header class="topbar"><div class="wrap">
   <a class="brand" href="/"><span class="logo">${icon('cap')}</span><span><b>Méthode Polytechnique</b><small>Plateforme de partage</small></span></a>
   <form class="search" action="/search">${icon('search')}<input name="q" placeholder="Rechercher un cours, un TP, un examen…" value="${esc(opts.q || '')}"></form>
   ${u ? `<nav><a class="btn primary" href="/add">${icon('plus')}Ajouter</a>
-    ${bell(req, u)}
+    ${bell(req, u, res.locals.notif)}
     <span class="who">${avatar(u.fullname, 'sm')}<span><b>${esc(u.fullname)}</b><small>${esc(u.email)}</small></span></span>
     <a href="/logout" class="iconbtn" title="Déconnexion">${icon('logout')}</a></nav>` : ''}
 </div></header>`}
@@ -250,6 +325,13 @@ ${u && !opts.bare ? `<script>
 </script>` : ''}
 ${opts.bare ? '<p class="credit">Réalisé par <b>Mohamed Afrad</b></p>' : '<footer><div class="wrap"><span>Méthode Polytechnique · partagez, révisez, réussissez.</span><span>Réalisé par <b>Mohamed Afrad</b></span></div></footer>'}
 </body></html>`;
+}
+
+// Rendu d'une page avec les notifications de l'utilisateur connecté
+async function render(res, title, body, opts = {}) {
+  const u = res.locals.user;
+  if (u && !opts.bare && !res.locals.notif) res.locals.notif = { count: await unreadCount(u), items: await notifList(u, 8) };
+  res.send(page(res, title, body, opts));
 }
 
 function resourceRow(r) {
@@ -308,16 +390,16 @@ app.get('/login', (req, res) => {
 
 const safeNext = (n) => (typeof n === 'string' && n.startsWith('/') && !n.startsWith('//') ? n : '/');
 
-app.post('/login', checkCsrf, (req, res) => {
+app.post('/login', checkCsrf, ah(async (req, res) => {
   const email = String(req.body.email || '').trim().toLowerCase();
-  const u = db.prepare('SELECT * FROM users WHERE email = ?').get(email);
-  if (!u || !bcrypt.compareSync(String(req.body.password || ''), u.password_hash))
+  const u = await one('SELECT * FROM users WHERE email = $1', [email]);
+  if (!u || !(await bcrypt.compare(String(req.body.password || ''), u.password_hash)))
     return res.redirect('/login?err=' + encodeURIComponent('Email ou mot de passe incorrect'));
   req.session.uid = u.id;
   res.redirect(safeNext(req.body.next));
-});
+}));
 
-app.post('/register', checkCsrf, (req, res) => {
+app.post('/register', checkCsrf, ah(async (req, res) => {
   const email = String(req.body.email || '').trim().toLowerCase();
   const fullname = String(req.body.fullname || '').trim().replace(/\s+/g, ' ').slice(0, 60);
   const password = String(req.body.password || '');
@@ -325,31 +407,33 @@ app.post('/register', checkCsrf, (req, res) => {
   if (!EMAIL_RE.test(email)) return fail(`Seules les adresses @${EMAIL_DOMAIN} sont acceptées`);
   if (!fullname) return fail('Indiquez votre nom complet');
   if (password.length < 6) return fail('Le mot de passe doit contenir au moins 6 caractères');
-  if (db.prepare('SELECT 1 FROM users WHERE email = ?').get(email)) return fail('Un compte existe déjà avec cet email');
-  const isFirst = db.prepare('SELECT COUNT(*) AS n FROM users WHERE email IS NOT NULL').get().n === 0;
-  const maxId = db.prepare('SELECT COALESCE(MAX(id), 0) AS m FROM resources').get().m;
-  const r = db.prepare('INSERT INTO users (username, email, fullname, password_hash, is_admin, notif_seen_id) VALUES (?, ?, ?, ?, ?, ?)')
-    .run(email, email, fullname, bcrypt.hashSync(password, 10), isFirst ? 1 : 0, maxId);
-  req.session.uid = Number(r.lastInsertRowid);
+  if (await one('SELECT 1 FROM users WHERE email = $1', [email])) return fail('Un compte existe déjà avec cet email');
+  const isFirst = (await one('SELECT COUNT(*)::int AS n FROM users')).n === 0;
+  const maxId = (await one('SELECT COALESCE(MAX(id), 0)::int AS m FROM resources')).m;
+  const hash = await bcrypt.hash(password, 10);
+  const r = await one(`INSERT INTO users (email, fullname, password_hash, is_admin, notif_seen_id) VALUES ($1, $2, $3, $4, $5)
+    ON CONFLICT (email) DO NOTHING RETURNING id`, [email, fullname, hash, isFirst, maxId]);
+  if (!r) return fail('Un compte existe déjà avec cet email');
+  req.session.uid = r.id;
   res.redirect('/');
-});
+}));
 
 app.get('/logout', (req, res) => { req.session = null; res.redirect('/login'); });
 
 app.use(requireLogin);
 
 // ---------- Accueil ----------
-app.get('/', (req, res) => {
-  const mods = db.prepare(`SELECT m.*, COUNT(r.id) AS n FROM modules m LEFT JOIN resources r ON r.module_id = m.id
-    GROUP BY m.id ORDER BY m.semester, m.code`).all();
-  const statMap = Object.fromEntries(db.prepare('SELECT type, COUNT(*) AS n FROM resources GROUP BY type').all().map((s) => [s.type, s.n]));
-  const recent = db.prepare(`SELECT r.*, u.fullname, m.code FROM resources r LEFT JOIN users u ON u.id = r.user_id
-    JOIN modules m ON m.id = r.module_id ORDER BY r.id DESC LIMIT 8`).all();
-  const nUsers = db.prepare('SELECT COUNT(*) n FROM users WHERE email IS NOT NULL').get().n;
+app.get('/', ah(async (req, res) => {
+  const mods = await q(`SELECT m.*, COUNT(r.id)::int AS n FROM modules m LEFT JOIN resources r ON r.module_id = m.id
+    GROUP BY m.id ORDER BY m.semester, m.code`);
+  const statMap = Object.fromEntries((await q('SELECT type, COUNT(*)::int AS n FROM resources GROUP BY type')).map((s) => [s.type, s.n]));
+  const recent = await q(`SELECT r.*, u.fullname, m.code FROM resources r LEFT JOIN users u ON u.id = r.user_id
+    JOIN modules m ON m.id = r.module_id ORDER BY r.id DESC LIMIT 8`);
+  const nUsers = (await one('SELECT COUNT(*)::int AS n FROM users')).n;
   const bySem = {};
   for (const m of mods) (bySem[m.semester] ||= []).push(m);
 
-  res.send(page(res, 'Accueil', `
+  await render(res, 'Accueil', `
   <section class="hero">
     <div><h1>Bonjour, ${esc(res.locals.user.fullname.split(' ')[0])}</h1>
     <p>Résumés, TP corrigés, examens précédents — tout pour réviser avec la Méthode Polytechnique.</p></div>
@@ -366,12 +450,12 @@ app.get('/', (req, res) => {
   </div>`).join('')}
   <h2 class="section">${icon('clock')}Derniers ajouts</h2>
   <div class="list">${recent.length ? recent.map(resourceRow).join('') : `<p class="empty">${icon('folder', 'lg')}Aucune ressource pour le moment.<br><a href="/add">Soyez le premier à ajouter quelque chose</a></p>`}</div>
-  `));
-});
+  `);
+}));
 
 // ---------- Modules ----------
-app.get('/modules/new', (req, res) => {
-  res.send(page(res, 'Nouveau module', `
+app.get('/modules/new', ah(async (req, res) => {
+  await render(res, 'Nouveau module', `
   <a class="back" href="/">${icon('back')}Tous les modules</a>
   <form method="post" action="/modules" class="card narrow">
     <h2>${icon('folder')}Ajouter un module</h2>${csrf(req)}
@@ -380,31 +464,34 @@ app.get('/modules/new', (req, res) => {
     <div class="row2"><label>Semestre<input name="semester" required value="Semestre 7" maxlength="30"></label>
     <label>Crédits<input name="credits" type="number" min="0" max="30"></label></div>
     <button class="btn primary">${icon('plus')}Créer le module</button>
-  </form>`));
-});
+  </form>`);
+}));
 
-app.post('/modules', checkCsrf, (req, res) => {
+app.post('/modules', checkCsrf, ah(async (req, res) => {
   const code = String(req.body.code || '').trim().toUpperCase().slice(0, 15);
   const name = String(req.body.name || '').trim().slice(0, 100);
   const semester = String(req.body.semester || '').trim().slice(0, 30) || 'Semestre 7';
   const credits = req.body.credits ? parseInt(req.body.credits, 10) : null;
   if (!code || !name) return res.redirect('/modules/new');
-  const existing = db.prepare('SELECT id FROM modules WHERE code = ?').get(code);
+  const existing = await one('SELECT id FROM modules WHERE code = $1', [code]);
   if (existing) return res.redirect('/m/' + existing.id);
-  const r = db.prepare('INSERT INTO modules (code, name, semester, credits, created_by) VALUES (?, ?, ?, ?, ?)')
-    .run(code, name, semester, Number.isFinite(credits) ? credits : null, res.locals.user.id);
-  res.redirect('/m/' + r.lastInsertRowid);
-});
+  const r = await one('INSERT INTO modules (code, name, semester, credits, created_by) VALUES ($1, $2, $3, $4, $5) RETURNING id',
+    [code, name, semester, Number.isFinite(credits) ? credits : null, res.locals.user.id]);
+  res.redirect('/m/' + r.id);
+}));
 
-app.get('/m/:id', (req, res) => {
-  const m = db.prepare('SELECT m.*, u.fullname AS creator FROM modules m LEFT JOIN users u ON u.id = m.created_by WHERE m.id = ?').get(req.params.id);
-  if (!m) return res.status(404).send(page(res, 'Introuvable', '<div class="card"><h2>Module introuvable</h2></div>'));
+const intId = (v) => (/^\d{1,9}$/.test(String(v)) ? Number(v) : null);
+
+app.get('/m/:id', ah(async (req, res) => {
+  const id = intId(req.params.id);
+  const m = id && await one('SELECT m.*, u.fullname AS creator FROM modules m LEFT JOIN users u ON u.id = m.created_by WHERE m.id = $1', [id]);
+  if (!m) return res.status(404), render(res, 'Introuvable', '<div class="card"><h2>Module introuvable</h2></div>');
   const type = TYPES[req.query.type] ? req.query.type : null;
-  const rows = db.prepare(`SELECT r.*, u.fullname FROM resources r LEFT JOIN users u ON u.id = r.user_id
-    WHERE r.module_id = ? ${type ? 'AND r.type = ?' : ''} ORDER BY r.id DESC`).all(...(type ? [m.id, type] : [m.id]));
-  const counts = Object.fromEntries(db.prepare('SELECT type, COUNT(*) n FROM resources WHERE module_id = ? GROUP BY type').all(m.id).map((c) => [c.type, c.n]));
+  const rows = await q(`SELECT r.*, u.fullname FROM resources r LEFT JOIN users u ON u.id = r.user_id
+    WHERE r.module_id = $1 ${type ? 'AND r.type = $2' : ''} ORDER BY r.id DESC`, type ? [m.id, type] : [m.id]);
+  const counts = Object.fromEntries((await q('SELECT type, COUNT(*)::int AS n FROM resources WHERE module_id = $1 GROUP BY type', [m.id])).map((c) => [c.type, c.n]));
   const total = Object.values(counts).reduce((a, b) => a + b, 0);
-  res.send(page(res, m.name, `
+  await render(res, m.name, `
   <a class="back" href="/">${icon('back')}Tous les modules</a>
   <div class="mod-head" style="--c:${modColor(m.code)}"><div><span class="code">${esc(m.code)}</span><h1>${esc(m.name)}</h1>
     <p>${esc(m.semester)}${m.credits ? ' · ' + m.credits + ' crédits' : ''}${m.creator ? ` · ajouté par <b>${esc(m.creator)}</b>` : ''}</p></div>
@@ -412,16 +499,16 @@ app.get('/m/:id', (req, res) => {
   <div class="tabs"><a href="/m/${m.id}" class="${!type ? 'on' : ''}">${icon('layers')}Tout <i>${total}</i></a>
     ${Object.entries(TYPES).map(([k, t]) => `<a href="/m/${m.id}?type=${k}" class="${type === k ? 'on' : ''}">${icon(t.icon)}${t.label} <i>${counts[k] || 0}</i></a>`).join('')}</div>
   <div class="list">${rows.length ? rows.map(resourceRow).join('') : `<p class="empty">${icon('folder', 'lg')}Rien ici pour l'instant.<br><a href="/add?module=${m.id}${type ? '&type=' + type : ''}">Ajoutez la première ressource</a></p>`}</div>
-  `));
-});
+  `);
+}));
 
 // ---------- Ressources ----------
-app.get('/add', (req, res) => {
-  const mods = db.prepare('SELECT * FROM modules ORDER BY semester, code').all();
+app.get('/add', ah(async (req, res) => {
+  const mods = await q('SELECT * FROM modules ORDER BY semester, code');
   const selMod = String(req.query.module || '');
   const selType = TYPES[req.query.type] ? req.query.type : 'resume';
   const err = req.query.err ? `<p class="error">${esc(req.query.err)}</p>` : '';
-  res.send(page(res, 'Ajouter', `
+  await render(res, 'Ajouter', `
   <a class="back" href="/">${icon('back')}Retour</a>
   <form method="post" action="/add" enctype="multipart/form-data" class="card narrow">
     <h2>${icon('plus')}Ajouter une ressource</h2>
@@ -435,39 +522,45 @@ app.get('/add', (req, res) => {
     <label>Contenu / notes <small>(optionnel — résumé, consignes, correction…)</small><textarea name="content" rows="9" maxlength="100000"></textarea></label>
     <label>Fichier <small>(optionnel — PDF, Word, PPT, ZIP, image, code… 50 Mo max)</small><input type="file" name="file"></label>
     <button class="btn primary">${icon('plus')}Publier</button>
-  </form>`));
-});
+  </form>`);
+}));
 
 app.post('/add', (req, res, next) => {
   upload.single('file')(req, res, (err) => {
     if (err) return res.redirect('/add?err=' + encodeURIComponent(err.code === 'LIMIT_FILE_SIZE' ? 'Fichier trop volumineux (50 Mo max)' : 'Erreur de téléversement'));
     next();
   });
-}, checkCsrf, (req, res) => {
+}, checkCsrf, ah(async (req, res) => {
   const b = req.body;
-  const mod = db.prepare('SELECT id FROM modules WHERE id = ?').get(b.module_id);
+  const modId = intId(b.module_id);
+  const mod = modId && await one('SELECT id FROM modules WHERE id = $1', [modId]);
   const title = String(b.title || '').trim().slice(0, 150);
   const content = String(b.content || '').trim().slice(0, 100000);
-  if (!mod || !TYPES[b.type] || !title || (!content && !req.file)) {
-    if (req.file) fs.unlink(req.file.path, () => {});
+  if (!mod || !TYPES[b.type] || !title || (!content && !req.file))
     return res.redirect('/add?err=' + encodeURIComponent('Ajoutez un titre et au moins un contenu texte ou un fichier (PDF, Office, ZIP, images, code).'));
+  let key = null;
+  if (req.file) {
+    key = crypto.randomBytes(16).toString('hex') + path.extname(req.file.originalname).toLowerCase();
+    try { await storage.put(key, req.file.buffer, mimeOf(req.file.originalname)); }
+    catch (e) { console.error(e); return res.redirect('/add?err=' + encodeURIComponent("Le fichier n'a pas pu être enregistré. Réessayez.")); }
   }
-  const r = db.prepare(`INSERT INTO resources (module_id, type, title, year, content, file_name, file_path, file_size, user_id)
-    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`).run(mod.id, b.type, title, String(b.year || '').trim().slice(0, 30) || null,
-    content || null, req.file ? req.file.originalname : null, req.file ? req.file.filename : null, req.file ? req.file.size : null, res.locals.user.id);
-  res.redirect('/r/' + r.lastInsertRowid);
-});
+  const r = await one(`INSERT INTO resources (module_id, type, title, year, content, file_name, file_path, file_size, user_id)
+    VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9) RETURNING id`, [mod.id, b.type, title, String(b.year || '').trim().slice(0, 30) || null,
+    content || null, req.file ? req.file.originalname : null, key, req.file ? req.file.size : null, res.locals.user.id]);
+  res.redirect('/r/' + r.id);
+}));
 
-app.get('/r/:id', (req, res) => {
-  const r = db.prepare(`SELECT r.*, u.fullname, u.email, m.code, m.name AS module_name FROM resources r LEFT JOIN users u ON u.id = r.user_id
-    JOIN modules m ON m.id = r.module_id WHERE r.id = ?`).get(req.params.id);
-  if (!r) return res.status(404).send(page(res, 'Introuvable', '<div class="card"><h2>Ressource introuvable</h2></div>'));
+app.get('/r/:id', ah(async (req, res) => {
+  const id = intId(req.params.id);
+  const r = id && await one(`SELECT r.*, u.fullname, u.email, m.code, m.name AS module_name FROM resources r LEFT JOIN users u ON u.id = r.user_id
+    JOIN modules m ON m.id = r.module_id WHERE r.id = $1`, [id]);
+  if (!r) return res.status(404), render(res, 'Introuvable', '<div class="card"><h2>Ressource introuvable</h2></div>');
   const t = typeOf(r.type);
   const u = res.locals.user;
   const canDelete = u.is_admin || u.id === r.user_id;
   const isImg = r.file_name && /\.(png|jpe?g|gif|webp)$/i.test(r.file_name);
   const isPdf = r.file_name && /\.pdf$/i.test(r.file_name);
-  res.send(page(res, r.title, `
+  await render(res, r.title, `
   <a class="back" href="/m/${r.module_id}">${icon('back')}${esc(r.code)} · ${esc(r.module_name)}</a>
   <article class="card">
     <div class="res-head"><span class="tag big">${icon(t.icon)}${t.label}</span>${r.year ? `<span class="tag light">${icon('calendar')}${esc(r.year)}</span>` : ''}</div>
@@ -479,67 +572,84 @@ app.get('/r/:id', (req, res) => {
       ${isImg ? `<img class="preview" src="/files/${r.id}?inline=1" alt="">` : ''}
       ${isPdf ? `<iframe class="preview" src="/files/${r.id}?inline=1"></iframe>` : ''}` : ''}
     ${canDelete ? `<form method="post" action="/r/${r.id}/delete" onsubmit="return confirm('Supprimer définitivement cette ressource ?')">${csrf(req)}<button class="btn danger">${icon('trash')}Supprimer</button></form>` : ''}
-  </article>`));
-});
+  </article>`);
+}));
 
-app.post('/r/:id/delete', checkCsrf, (req, res) => {
-  const r = db.prepare('SELECT * FROM resources WHERE id = ?').get(req.params.id);
+app.post('/r/:id/delete', checkCsrf, ah(async (req, res) => {
+  const id = intId(req.params.id);
+  const r = id && await one('SELECT * FROM resources WHERE id = $1', [id]);
   const u = res.locals.user;
-  if (!r || !(u.is_admin || u.id === r.user_id)) return res.status(403).send(page(res, 'Interdit', '<div class="card"><h2>Action non autorisée</h2></div>'));
-  db.prepare('DELETE FROM resources WHERE id = ?').run(r.id);
-  if (r.file_path) fs.unlink(path.join(UPLOAD_DIR, r.file_path), () => {});
+  if (!r || !(u.is_admin || u.id === r.user_id)) return res.status(403), render(res, 'Interdit', '<div class="card"><h2>Action non autorisée</h2></div>');
+  await q('DELETE FROM resources WHERE id = $1', [r.id]);
+  if (r.file_path) await storage.del(r.file_path);
   res.redirect('/m/' + r.module_id);
-});
+}));
 
-app.get('/files/:id', (req, res) => {
-  const r = db.prepare('SELECT file_name, file_path FROM resources WHERE id = ?').get(req.params.id);
+app.get('/files/:id', ah(async (req, res) => {
+  const id = intId(req.params.id);
+  const r = id && await one('SELECT file_name, file_path FROM resources WHERE id = $1', [id]);
   if (!r || !r.file_path) return res.sendStatus(404);
-  const full = path.join(UPLOAD_DIR, path.basename(r.file_path));
   const inline = req.query.inline && /\.(pdf|png|jpe?g|gif|webp)$/i.test(r.file_name);
   res.setHeader('X-Content-Type-Options', 'nosniff');
-  if (inline) { res.type(path.extname(r.file_name)); res.setHeader('Content-Disposition', `inline; filename*=UTF-8''${encodeURIComponent(r.file_name)}`); return res.sendFile(full); }
-  res.download(full, r.file_name);
-});
+  res.setHeader('Content-Type', inline ? mimeOf(r.file_name) : 'application/octet-stream');
+  res.setHeader('Content-Disposition', `${inline ? 'inline' : 'attachment'}; filename*=UTF-8''${encodeURIComponent(r.file_name)}`);
+  await storage.send(res, r.file_path);
+}));
 
 // ---------- Notifications ----------
-app.get('/notifications/count', (req, res) => {
-  res.set('Cache-Control', 'no-store').json({ unread: unreadCount(res.locals.user) });
-});
+app.get('/notifications/count', ah(async (req, res) => {
+  res.set('Cache-Control', 'no-store').json({ unread: await unreadCount(res.locals.user) });
+}));
 
-app.post('/notifications/read', checkCsrf, (req, res) => {
-  markAllRead(res.locals.user);
+app.post('/notifications/read', checkCsrf, ah(async (req, res) => {
+  await markAllRead(res.locals.user);
   if (req.get('X-Requested-With') === 'fetch') return res.json({ ok: true });
   let back = '/';
   try { back = new URL(req.get('Referer')).pathname; } catch {}
   res.redirect(safeNext(back));
-});
+}));
 
-app.get('/notifications', (req, res) => {
+app.get('/notifications', ah(async (req, res) => {
   const u = res.locals.user;
   const seen = u.notif_seen_id;
-  const items = notifList(u, 100);
+  const items = await notifList(u, 100);
   const nNew = items.filter((i) => i.id > seen).length;
-  markAllRead(u);
-  res.locals.user = { ...u, notif_seen_id: Number.MAX_SAFE_INTEGER }; // badge vide sur cette page
-  res.send(page(res, 'Notifications', `
+  await markAllRead(u);
+  res.locals.notif = { count: 0, items: items.slice(0, 8) };
+  res.locals.user = { ...u, notif_seen_id: Number.MAX_SAFE_INTEGER };
+  await render(res, 'Notifications', `
   <a class="back" href="/">${icon('back')}Accueil</a>
   <div class="card narrow notif-page">
     <h2>${icon('bell')}Notifications</h2>
     <p class="muted">${nNew ? `${nNew} nouvelle${nNew > 1 ? 's' : ''} depuis votre dernière visite` : 'Vous êtes à jour'}</p>
     <div class="bell-list">${items.length ? items.map((i) => notifItem(i, seen)).join('') : `<p class="bell-empty">${icon('bell', 'lg')}Aucune notification pour l'instant</p>`}</div>
-  </div>`));
-});
+  </div>`);
+}));
 
 // ---------- Recherche ----------
-app.get('/search', (req, res) => {
-  const q = String(req.query.q || '').trim().slice(0, 100);
-  const like = '%' + q.replace(/[%_]/g, '') + '%';
-  const rows = q ? db.prepare(`SELECT r.*, u.fullname, m.code FROM resources r LEFT JOIN users u ON u.id = r.user_id
+app.get('/search', ah(async (req, res) => {
+  const qs = String(req.query.q || '').trim().slice(0, 100);
+  const like = '%' + qs.replace(/[\\%_]/g, '') + '%';
+  const rows = qs ? await q(`SELECT r.*, u.fullname, m.code FROM resources r LEFT JOIN users u ON u.id = r.user_id
     JOIN modules m ON m.id = r.module_id
-    WHERE r.title LIKE ? OR r.content LIKE ? OR m.name LIKE ? OR m.code LIKE ? OR r.year LIKE ? OR u.fullname LIKE ? ORDER BY r.id DESC LIMIT 100`).all(like, like, like, like, like, like) : [];
-  res.send(page(res, 'Recherche', `
-  <h2 class="section">${icon('search')}Résultats pour « ${esc(q)} » <small>${rows.length}</small></h2>
-  <div class="list">${rows.length ? rows.map(resourceRow).join('') : `<p class="empty">${icon('search', 'lg')}Aucun résultat.</p>`}</div>`, { q }));
+    WHERE r.title ILIKE $1 OR r.content ILIKE $1 OR m.name ILIKE $1 OR m.code ILIKE $1 OR r.year ILIKE $1 OR u.fullname ILIKE $1
+    ORDER BY r.id DESC LIMIT 100`, [like]) : [];
+  await render(res, 'Recherche', `
+  <h2 class="section">${icon('search')}Résultats pour « ${esc(qs)} » <small>${rows.length}</small></h2>
+  <div class="list">${rows.length ? rows.map(resourceRow).join('') : `<p class="empty">${icon('search', 'lg')}Aucun résultat.</p>`}</div>`, { q: qs });
+}));
+
+// ---------- Erreurs ----------
+app.use((err, req, res, next) => {
+  console.error(err);
+  if (res.headersSent) return res.end();
+  res.status(500).send('<!doctype html><meta charset="utf-8"><title>Erreur</title><p style="font-family:sans-serif;padding:40px">Une erreur est survenue. Réessayez dans un instant.</p>');
 });
 
-app.listen(PORT, () => console.log(`Méthode Polytechnique en ligne : http://localhost:${PORT}`));
+// ---------- Démarrage ----------
+(async () => {
+  await initDb();
+  await storage.init();
+  console.log('Fichiers :', storage.name);
+  app.listen(PORT, () => console.log(`Méthode Polytechnique en ligne : http://localhost:${PORT}`));
+})().catch((e) => { console.error('Démarrage impossible :', e.message); process.exit(1); });
