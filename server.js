@@ -315,6 +315,11 @@ function requireLogin(req, res, next) {
   if (!res.locals.user) return res.redirect('/login?next=' + encodeURIComponent(req.originalUrl));
   next();
 }
+// La liste des membres n'est visible que par l'administrateur (les autres voient seulement le nombre)
+function requireAdmin(req, res, next) {
+  if (res.locals.user?.is_admin) return next();
+  res.status(403).send(page(res, 'Accès réservé', `<div class="card narrow"><h2>${icon('lock')}Accès réservé</h2><p class="muted">La liste des membres est réservée à l'administrateur.</p><a class="btn primary" href="/">Retour à l'accueil</a></div>`));
+}
 // Seul l'administrateur peut ajouter (ressources, modules, fichiers)
 const canAdd = (u) => !!(u && u.is_admin);
 function requireAdder(req, res, next) {
@@ -386,7 +391,7 @@ ${opts.bare ? '' : `<header class="topbar"><div class="wrap">
   <a class="brand" href="/"><span class="logo">${icon('cap')}</span><span><b>Méthode Polytechnique</b><small>Plateforme de partage</small></span></a>
   <form class="search" action="/search">${icon('search')}<input name="q" placeholder="Rechercher un cours, un TP, un examen…" value="${esc(opts.q || '')}"></form>
   ${u ? `<nav>${canAdd(u) ? `<a class="btn primary" href="/add">${icon('plus')}Ajouter</a>` : ''}
-    <a href="/membres" class="iconbtn" title="Membres">${icon('users')}</a>
+    ${u.is_admin ? `<a href="/membres" class="iconbtn" title="Membres">${icon('users')}</a>` : ''}
     ${bell(req, u, res.locals.notif)}
     <span class="who">${avatar(u.fullname, 'sm')}<span><b>${esc(u.fullname)}</b><small>${u.is_admin ? 'Administrateur' : 'Membre'}</small></span></span>
     <a href="/logout" class="iconbtn" title="Déconnexion">${icon('logout')}</a></nav>` : ''}
@@ -540,7 +545,8 @@ app.get('/', ah(async (req, res) => {
   <section class="hero">
     <div><h1>Bonjour, ${esc(res.locals.user.fullname.split(' ')[0])}</h1>
     <p>Résumés, TP corrigés, examens précédents — tout pour réviser avec la Méthode Polytechnique.</p></div>
-    <div class="hero-meta"><a href="/membres" title="Voir les membres">${icon('user')}${nUsers} membre${nUsers > 1 ? 's' : ''}<i class="dot"></i>${nOnline} en ligne</a><span>${icon('layers')}${mods.length} modules</span></div>
+    <div class="hero-meta">${(() => { const inner = `${icon('user')}${nUsers} membre${nUsers > 1 ? 's' : ''}<i class="dot"></i>${nOnline} en ligne`;
+      return res.locals.user.is_admin ? `<a href="/membres" title="Voir les membres">${inner}</a>` : `<span class="count">${inner}</span>`; })()}<span>${icon('layers')}${mods.length} modules</span></div>
   </section>
   <div class="stats">${Object.entries(TYPES).map(([k, t]) => `<div>${icon(t.icon)}<b>${statMap[k] || 0}</b><small>${t.label}</small></div>`).join('')}</div>
   ${Object.entries(bySem).map(([sem, list]) => `
@@ -814,7 +820,7 @@ app.get('/notifications', ah(async (req, res) => {
 // « En ligne » = actif dans les 5 dernières minutes (une page ouverte rafraîchit l'activité toutes les 30 s)
 const ONLINE_SQL = "(last_seen IS NOT NULL AND last_seen > now() - interval '5 minutes')";
 
-app.get('/membres', ah(async (req, res) => {
+app.get('/membres', requireAdmin, ah(async (req, res) => {
   const users = await q(`SELECT u.id, u.fullname, u.is_admin, u.last_seen, u.created_at, ${ONLINE_SQL.replace(/last_seen/g, 'u.last_seen')} AS online,
       (SELECT COUNT(*)::int FROM resources r WHERE r.user_id = u.id) AS n
     FROM users u ORDER BY online DESC, u.last_seen DESC NULLS LAST, u.id`);
