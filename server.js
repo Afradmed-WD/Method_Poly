@@ -341,12 +341,24 @@ const initials = (n) => String(n || '?').trim().split(/\s+/).slice(0, 2).map((w)
 const avatar = (n, cls = '') => `<span class="avatar ${cls}">${esc(initials(n))}</span>`;
 const csrf = (req) => `<input type="hidden" name="_csrf" value="${esc(req.session.csrf)}">`;
 
+// ---------- Semestres désactivés ----------
+// Un semestre désactivé s'affiche grisé « Bientôt disponible » : les membres ne voient ni ses modules ni ses ressources ;
+// l'admin peut y préparer du contenu puis l'activer d'un clic.
+const DEFAULT_DISABLED = ['Semestre 8'];
+async function disabledSems() {
+  const v = await getSetting('disabled_semesters');
+  try { return v ? JSON.parse(v) : DEFAULT_DISABLED; } catch { return DEFAULT_DISABLED; }
+}
+const hiddenSems = async (u) => (u?.is_admin ? [] : await disabledSems()); // semestres cachés pour cet utilisateur
+const semSort = (a, b) => a.localeCompare(b, 'fr', { numeric: true });
+
 // ---------- Notifications ----------
 // Une notification = une ressource ajoutée par un autre membre. Non lue si son id > notif_seen_id.
-const unreadCount = async (u) => (await one('SELECT COUNT(*)::int AS n FROM resources WHERE id > $1 AND (user_id IS NULL OR user_id <> $2)', [u.notif_seen_id, u.id])).n;
-const notifList = (u, limit) => q(`SELECT r.id, r.type, r.title, r.created_at, u.fullname, m.code
+const unreadCount = async (u) => (await one(`SELECT COUNT(*)::int AS n FROM resources r JOIN modules m ON m.id = r.module_id
+  WHERE r.id > $1 AND (r.user_id IS NULL OR r.user_id <> $2) AND m.semester <> ALL($3::text[])`, [u.notif_seen_id, u.id, await hiddenSems(u)])).n;
+const notifList = async (u, limit) => q(`SELECT r.id, r.type, r.title, r.created_at, u.fullname, m.code
   FROM resources r LEFT JOIN users u ON u.id = r.user_id JOIN modules m ON m.id = r.module_id
-  WHERE r.user_id IS NULL OR r.user_id <> $1 ORDER BY r.id DESC LIMIT $2`, [u.id, limit]);
+  WHERE (r.user_id IS NULL OR r.user_id <> $1) AND m.semester <> ALL($3::text[]) ORDER BY r.id DESC LIMIT $2`, [u.id, limit, await hiddenSems(u)]);
 const markAllRead = (u) => q('UPDATE users SET notif_seen_id = (SELECT COALESCE(MAX(id), 0) FROM resources) WHERE id = $1', [u.id]);
 
 function timeAgo(d) {
@@ -535,12 +547,27 @@ app.use(requireLogin);
 app.get('/', ah(async (req, res) => {
   const mods = await q(`SELECT m.*, COUNT(r.id)::int AS n FROM modules m LEFT JOIN resources r ON r.module_id = m.id
     GROUP BY m.id ORDER BY m.semester, m.code`);
-  const statMap = Object.fromEntries((await q('SELECT type, COUNT(*)::int AS n FROM resources GROUP BY type')).map((s) => [s.type, s.n]));
+  const me = res.locals.user;
+  const disabled = await disabledSems();
+  const hidden = me.is_admin ? [] : disabled;
+  const statMap = Object.fromEntries((await q(`SELECT r.type, COUNT(*)::int AS n FROM resources r JOIN modules m ON m.id = r.module_id
+    WHERE m.semester <> ALL($1::text[]) GROUP BY r.type`, [hidden])).map((s) => [s.type, s.n]));
   const recent = await q(`SELECT r.*, u.fullname, m.code FROM resources r LEFT JOIN users u ON u.id = r.user_id
-    JOIN modules m ON m.id = r.module_id ORDER BY r.id DESC LIMIT 8`);
+    JOIN modules m ON m.id = r.module_id WHERE m.semester <> ALL($1::text[]) ORDER BY r.id DESC LIMIT 8`, [hidden]);
   const { n: nUsers, online: nOnline } = await one(`SELECT COUNT(*)::int AS n, COUNT(*) FILTER (WHERE ${ONLINE_SQL})::int AS online FROM users`);
   const bySem = {};
+  for (const sem of disabled) bySem[sem] = [];
   for (const m of mods) (bySem[m.semester] ||= []).push(m);
+  const sems = Object.keys(bySem).sort(semSort);
+  // Carte de module : grisée et non cliquable pour les membres si le semestre est désactivé
+  const modCard = (m, off) => (off && !me.is_admin)
+    ? `<div class="mod disabled" style="--c:${modColor(m.code)}" aria-disabled="true">
+    <span class="mod-top"><span class="code">${esc(m.code)}</span>${icon('lock')}</span>
+    <b>${esc(m.name)}</b><small>Bientôt disponible</small></div>`
+    : `<a class="mod${off ? ' soon' : ''}" href="/m/${m.id}" style="--c:${modColor(m.code)}">
+    <span class="mod-top"><span class="code">${esc(m.code)}</span>${m.credits ? `<span class="cr">${m.credits} crédits</span>` : ''}</span>
+    <b>${esc(m.name)}</b>
+    <small>${icon('layers')}${m.n} ressource${m.n > 1 ? 's' : ''}</small></a>`;
 
   await render(res, 'Accueil', `
   <section class="hero">
@@ -550,14 +577,13 @@ app.get('/', ah(async (req, res) => {
       return res.locals.user.is_admin ? `<a href="/membres" title="Voir les membres">${inner}</a>` : `<span class="count">${inner}</span>`; })()}<span>${icon('layers')}${mods.length} modules</span></div>
   </section>
   <div class="stats">${Object.entries(TYPES).map(([k, t]) => `<div>${icon(t.icon)}<b>${statMap[k] || 0}</b><small>${t.label}</small></div>`).join('')}</div>
-  ${Object.entries(bySem).map(([sem, list]) => `
-  <h2 class="section">${icon('folder')}${esc(sem)}</h2>
-  <div class="grid">${list.map((m) => `<a class="mod" href="/m/${m.id}" style="--c:${modColor(m.code)}">
-    <span class="mod-top"><span class="code">${esc(m.code)}</span>${m.credits ? `<span class="cr">${m.credits} crédits</span>` : ''}</span>
-    <b>${esc(m.name)}</b>
-    <small>${icon('layers')}${m.n} ressource${m.n > 1 ? 's' : ''}</small></a>`).join('')}
-    ${canAdd(res.locals.user) ? `<a class="mod add" href="/modules/new">${icon('plus', 'lg')}<b>Ajouter un module</b><small>Nouveau cours ou semestre</small></a>` : ''}
-  </div>`).join('')}
+  ${sems.map((sem) => { const off = disabled.includes(sem), list = bySem[sem]; return `
+  <h2 class="section${off ? ' off' : ''}">${icon(off ? 'lock' : 'folder')}${esc(sem)}${off ? '<span class="soon-tag">Bientôt disponible</span>' : ''}
+    ${me.is_admin && (off || sem === 'Semestre 8') ? `<form method="post" action="/semesters/toggle" class="semtoggle">${csrf(req)}<input type="hidden" name="sem" value="${esc(sem)}"><button class="btn">${off ? 'Activer pour les membres' : 'Désactiver'}</button></form>` : ''}</h2>
+  <div class="grid${off ? ' off' : ''}">${list.map((m) => modCard(m, off)).join('')}
+    ${!list.length && off && !me.is_admin ? `<div class="mod disabled placeholder">${icon('lock', 'lg')}<b>Bientôt disponible</b><small>Les modules du ${esc(sem)} arrivent prochainement</small></div>` : ''}
+    ${canAdd(me) ? `<a class="mod add" href="/modules/new?semester=${encodeURIComponent(sem)}">${icon('plus', 'lg')}<b>Ajouter un module</b><small>${esc(sem)}</small></a>` : ''}
+  </div>`; }).join('')}
   <h2 class="section">${icon('clock')}Derniers ajouts</h2>
   <div class="list">${recent.length ? recent.map(resourceRow).join('') : `<p class="empty">${icon('folder', 'lg')}Aucune ressource pour le moment.${canAdd(res.locals.user) ? '<br><a href="/add">Ajouter la première ressource</a>' : ''}</p>`}</div>
   `);
@@ -571,7 +597,7 @@ app.get('/modules/new', requireAdder, ah(async (req, res) => {
     <h2>${icon('folder')}Ajouter un module</h2>${csrf(req)}
     <label>Code<input name="code" required maxlength="15" placeholder="INF4061"></label>
     <label>Nom de la matière<input name="name" required maxlength="100"></label>
-    <div class="row2"><label>Semestre<input name="semester" required value="Semestre 7" maxlength="30"></label>
+    <div class="row2"><label>Semestre<input name="semester" required value="${esc(String(req.query.semester || 'Semestre 7').slice(0, 30))}" maxlength="30"></label>
     <label>Crédits<input name="credits" type="number" min="0" max="30"></label></div>
     <button class="btn primary">${icon('plus')}Créer le module</button>
   </form>`);
@@ -596,6 +622,7 @@ app.get('/m/:id', ah(async (req, res) => {
   const id = intId(req.params.id);
   const m = id && await one('SELECT m.*, u.fullname AS creator FROM modules m LEFT JOIN users u ON u.id = m.created_by WHERE m.id = $1', [id]);
   if (!m) return res.status(404), render(res, 'Introuvable', '<div class="card"><h2>Module introuvable</h2></div>');
+  if ((await hiddenSems(res.locals.user)).includes(m.semester)) return soonPage(res, m.semester);
   const type = TYPES[req.query.type] ? req.query.type : null;
   const rows = await q(`SELECT r.*, u.fullname FROM resources r LEFT JOIN users u ON u.id = r.user_id
     WHERE r.module_id = $1 ${type ? 'AND r.type = $2' : ''} ORDER BY r.id DESC`, type ? [m.id, type] : [m.id]);
@@ -780,9 +807,10 @@ app.post('/upload-url', requireAdder, checkCsrf, ah(async (req, res) => {
 
 app.get('/r/:id', ah(async (req, res) => {
   const id = intId(req.params.id);
-  const r = id && await one(`SELECT r.*, u.fullname, m.code, m.name AS module_name FROM resources r LEFT JOIN users u ON u.id = r.user_id
+  const r = id && await one(`SELECT r.*, u.fullname, m.code, m.name AS module_name, m.semester FROM resources r LEFT JOIN users u ON u.id = r.user_id
     JOIN modules m ON m.id = r.module_id WHERE r.id = $1`, [id]);
   if (!r) return res.status(404), render(res, 'Introuvable', '<div class="card"><h2>Ressource introuvable</h2></div>');
+  if ((await hiddenSems(res.locals.user)).includes(r.semester)) return soonPage(res, r.semester);
   const t = typeOf(r.type);
   const u = res.locals.user;
   const canDelete = u.is_admin || u.id === r.user_id;
@@ -815,8 +843,8 @@ app.post('/r/:id/delete', checkCsrf, ah(async (req, res) => {
 
 app.get('/files/:id', ah(async (req, res) => {
   const id = intId(req.params.id);
-  const r = id && await one('SELECT file_name, file_path FROM resources WHERE id = $1', [id]);
-  if (!r || !r.file_path) return res.sendStatus(404);
+  const r = id && await one('SELECT r.file_name, r.file_path, m.semester FROM resources r JOIN modules m ON m.id = r.module_id WHERE r.id = $1', [id]);
+  if (!r || !r.file_path || (await hiddenSems(res.locals.user)).includes(r.semester)) return res.sendStatus(404);
   const inline = req.query.inline && /\.(pdf|png|jpe?g|gif|webp)$/i.test(r.file_name);
   if (storage.direct) {
     const url = await storage.signedUrl(r.file_path, inline ? null : r.file_name);
@@ -858,6 +886,20 @@ app.get('/notifications', ah(async (req, res) => {
   </div>`);
 }));
 
+// ---------- Semestres : page « bientôt » et activation ----------
+const soonPage = (res, sem) => (res.status(403), render(res, 'Bientôt disponible',
+  `<a class="back" href="/">${icon('back')}Accueil</a><div class="card narrow"><h2>${icon('lock')}${esc(sem)}</h2>
+  <p class="muted">Ce semestre n'est pas encore ouvert. Son contenu sera disponible bientôt.</p><a class="btn primary" href="/">Retour à l'accueil</a></div>`));
+
+app.post('/semesters/toggle', requireAdmin, checkCsrf, ah(async (req, res) => {
+  const sem = String(req.body.sem || '').trim().slice(0, 30);
+  if (!sem) return res.redirect('/');
+  const list = await disabledSems();
+  const next = list.includes(sem) ? list.filter((x) => x !== sem) : [...list, sem];
+  await q('INSERT INTO settings (k, v) VALUES ($1, $2) ON CONFLICT (k) DO UPDATE SET v = EXCLUDED.v', ['disabled_semesters', JSON.stringify(next)]);
+  res.redirect('/');
+}));
+
 // ---------- Membres ----------
 // « En ligne » = actif dans les 5 dernières minutes (une page ouverte rafraîchit l'activité toutes les 30 s)
 const ONLINE_SQL = "(last_seen IS NOT NULL AND last_seen > now() - interval '5 minutes')";
@@ -889,8 +931,9 @@ app.get('/search', ah(async (req, res) => {
   const like = '%' + qs.replace(/[\\%_]/g, '') + '%';
   const rows = qs ? await q(`SELECT r.*, u.fullname, m.code FROM resources r LEFT JOIN users u ON u.id = r.user_id
     JOIN modules m ON m.id = r.module_id
-    WHERE r.title ILIKE $1 OR r.content ILIKE $1 OR m.name ILIKE $1 OR m.code ILIKE $1 OR r.year ILIKE $1 OR u.fullname ILIKE $1
-    ORDER BY r.id DESC LIMIT 100`, [like]) : [];
+    WHERE (r.title ILIKE $1 OR r.content ILIKE $1 OR m.name ILIKE $1 OR m.code ILIKE $1 OR r.year ILIKE $1 OR u.fullname ILIKE $1)
+      AND m.semester <> ALL($2::text[])
+    ORDER BY r.id DESC LIMIT 100`, [like, await hiddenSems(res.locals.user)]) : [];
   await render(res, 'Recherche', `
   <h2 class="section">${icon('search')}Résultats pour « ${esc(qs)} » <small>${rows.length}</small></h2>
   <div class="list">${rows.length ? rows.map(resourceRow).join('') : `<p class="empty">${icon('search', 'lg')}Aucun résultat.</p>`}</div>`, { q: qs });

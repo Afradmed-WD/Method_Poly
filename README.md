@@ -1,6 +1,6 @@
 # Méthode Polytechnique
 
-Plateforme de partage pour les étudiants de l'École Polytechnique : cours, résumés, TP + solutions, tests, examens précédents et consignes, classés par module (Semestre 7 déjà configuré).
+Plateforme de partage pour les étudiants de l'École Polytechnique : cours, résumés, TP + solutions, tests, examens précédents et consignes, classés par module (Semestre 7 configuré ; Semestre 8 affiché « Bientôt disponible », activable par l'admin).
 
 Réalisé par **Mohamed Afrad**.
 

@@ -277,3 +277,15 @@ iframe.preview { height: 75vh; }
 .curfile small { color: var(--g500); }
 .curfile .check { display: inline-flex; align-items: center; gap: 6px; margin: 0 0 0 auto; font-weight: 500; color: var(--danger); cursor: pointer; }
 .curfile .check input { width: auto; margin: 0; }
+
+/* ---------- Semestre désactivé ---------- */
+.section.off { color: var(--g500); }
+.soon-tag { font-size: 11px; font-weight: 700; text-transform: uppercase; letter-spacing: .6px; padding: 4px 10px; border-radius: 999px; background: var(--g100); color: var(--g500); border: 1px solid var(--g200); }
+.semtoggle { margin: 0 0 0 auto; }
+.semtoggle .btn { padding: 6px 12px; font-size: 13px; }
+.mod.disabled { cursor: not-allowed; opacity: .55; filter: grayscale(1); box-shadow: none; }
+.mod.disabled:hover { transform: none; border-color: var(--g200); box-shadow: none; }
+.mod.disabled .mod-top .i { color: var(--g400); }
+.mod.disabled.placeholder { border: 1.5px dashed var(--g300); background: transparent; justify-content: center; align-items: center; text-align: center; color: var(--g500); }
+.mod.disabled.placeholder::after { display: none; }
+.mod.soon { opacity: .7; }
