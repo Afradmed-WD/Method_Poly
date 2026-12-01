@@ -14,7 +14,7 @@ const PORT = process.env.PORT || 3000;
 // Connexion par nom d'utilisateur seul : 2 à 30 caractères (lettres, chiffres, espace, . _ -)
 const NAME_RE = /^[\p{L}\p{N}][\p{L}\p{N} ._-]{1,29}$/u;
 const cleanName = (s) => String(s || '').normalize('NFC').trim().replace(/\s+/g, ' ');
-const userKey = (s) => cleanName(s).toLowerCase(); // « Mohamed Afrad » et « mohamed afrad » = même compte
+const userKey = (s) => cleanName(s).toLowerCase(); // « Sara Benali » et « sara benali » = même compte
 
 // Seul ce compte peut ajouter des ressources et des modules ; il est protégé par un mot de passe
 const ADMIN_NAME = process.env.ADMIN_USERNAME || 'afradmed-WD';
@@ -432,7 +432,7 @@ ${u && !opts.bare ? `<script>
   }, 30000);
 })();
 </script>` : ''}
-${opts.bare ? '<p class="credit">Réalisé par <b>Mohamed Afrad</b></p>' : '<footer><div class="wrap"><span>Méthode Polytechnique · partagez, révisez, réussissez.</span><span>Réalisé par <b>Mohamed Afrad</b></span></div></footer>'}
+${opts.bare ? '' : '<footer><div class="wrap"><span>Méthode Polytechnique · partagez, révisez, réussissez.</span></div></footer>'}
 </body></html>`;
 }
 
@@ -476,7 +476,7 @@ app.get('/login', ah(async (req, res) => {
         <h2>Bienvenue</h2><p class="muted">Entrez votre nom d'utilisateur pour accéder au site.</p>
         ${err}
         ${csrf(req)}<input type="hidden" name="next" value="${next}">
-        <label>Nom d'utilisateur<span class="field">${icon('user')}<input name="username" required minlength="2" maxlength="30" autocomplete="username" autofocus placeholder="Ex : Mohamed Afrad"></span></label>
+        <label>Nom d'utilisateur<span class="field">${icon('user')}<input name="username" required minlength="2" maxlength="30" autocomplete="username" autofocus placeholder="Votre nom"></span></label>
         <button class="btn primary full">Entrer</button>
         <p class="switch">Première visite ? Votre compte est créé automatiquement avec ce nom.</p>
       </form>`;
@@ -914,6 +914,7 @@ app.get('/membres', requireAdmin, ah(async (req, res) => {
     <span class="minfo"><b>${esc(u.fullname)}${u.id === res.locals.user.id ? ' <small class="you">(vous)</small>' : ''}</b>
       <small>${u.is_admin ? `<span class="tag">${icon('lock')}Administrateur</span>` : 'Membre'}${u.n ? ` · ${u.n} ajout${u.n > 1 ? 's' : ''}` : ''}</small></span>
     <span class="mstatus">${u.online ? '<b class="live">En ligne</b>' : u.last_seen ? `Vu ${timeAgo(u.last_seen)}` : 'Jamais connecté'}</span>
+    ${u.is_admin ? '' : `<form method="post" action="/membres/${u.id}/delete" class="mdel" onsubmit="return confirm('Supprimer le compte « ${esc(u.fullname).replace(/'/g, '&#39;')} » ? Ses ajouts seront attribués à ${esc(ADMIN_NAME)}.')">${csrf(req)}<button class="iconbtn danger" title="Supprimer ce compte">${icon('trash')}</button></form>`}
   </div>`;
   await render(res, 'Membres', `
   <a class="back" href="/">${icon('back')}Accueil</a>
@@ -923,6 +924,18 @@ app.get('/membres', requireAdmin, ah(async (req, res) => {
     ${online.length ? `<h3 class="mgroup">En ligne maintenant</h3>${online.map(row).join('')}` : ''}
     ${users.length > online.length ? `<h3 class="mgroup">Hors ligne</h3>${users.filter((u) => !u.online).map(row).join('')}` : ''}
   </div>`);
+}));
+
+// Suppression d'un compte par l'admin : ses ressources et modules passent à l'administrateur
+app.post('/membres/:id/delete', requireAdmin, checkCsrf, ah(async (req, res) => {
+  const id = intId(req.params.id);
+  const target = id && await one('SELECT id, is_admin FROM users WHERE id = $1', [id]);
+  if (!target || target.is_admin) return res.redirect('/membres');
+  const admin = res.locals.user.id;
+  await q('UPDATE resources SET user_id = $1 WHERE user_id = $2', [admin, id]);
+  await q('UPDATE modules SET created_by = $1 WHERE created_by = $2', [admin, id]);
+  await q('DELETE FROM users WHERE id = $1', [id]);
+  res.redirect('/membres');
 }));
 
 // ---------- Recherche ----------

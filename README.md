@@ -2,8 +2,6 @@
 
 Plateforme de partage pour les étudiants de l'École Polytechnique : cours, résumés, TP + solutions, tests, examens précédents et consignes, classés par module (Semestre 7 configuré ; Semestre 8 affiché « Bientôt disponible », activable par l'admin).
 
-Réalisé par **Mohamed Afrad**.
-
 ## Fonctionnalités
 - Connexion par **nom d'utilisateur seul** (pas d'email ni de mot de passe) : le compte est créé à la première visite
 - **Seul le compte `afradmed-WD` peut ajouter, modifier** (catégorie, module, titre, année, contenu, fichier) **et supprimer** des ressources, et ajouter des modules. Ce compte est protégé par un mot de passe, choisi à sa première connexion.

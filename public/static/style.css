@@ -289,3 +289,7 @@ iframe.preview { height: 75vh; }
 .mod.disabled.placeholder { border: 1.5px dashed var(--g300); background: transparent; justify-content: center; align-items: center; text-align: center; color: var(--g500); }
 .mod.disabled.placeholder::after { display: none; }
 .mod.soon { opacity: .7; }
+.mdel { margin: 0 0 0 6px; }
+.iconbtn.danger { width: 32px; height: 32px; color: var(--g400); border-color: var(--g200); background: transparent; cursor: pointer; }
+.iconbtn.danger:hover { color: var(--danger); border-color: var(--danger); }
+.iconbtn.danger .i { width: 16px; height: 16px; }

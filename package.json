@@ -1,5 +1,5 @@
 {
-  "name": "afrad-drop",
+  "name": "methode-polytechnique",
   "version": "1.0.0",
   "description": "Méthode Polytechnique : résumés, solutions de TP et examens",
   "main": "server.js",
