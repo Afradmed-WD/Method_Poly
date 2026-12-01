@@ -119,7 +119,18 @@ async function initDb() {
   await q('CREATE TABLE IF NOT EXISTS settings (k TEXT PRIMARY KEY, v TEXT NOT NULL)');
   await q('ALTER TABLE users ADD COLUMN IF NOT EXISTS last_seen TIMESTAMPTZ');
   await q('ALTER TABLE resources ADD COLUMN IF NOT EXISTS updated_at TIMESTAMPTZ');
+  // Visiteurs anonymes (aucun compte) : uniquement pour compter qui est en ligne
+  await q(`CREATE TABLE IF NOT EXISTS visitors (vid TEXT PRIMARY KEY, first_seen TIMESTAMPTZ NOT NULL DEFAULT now(),
+    last_seen TIMESTAMPTZ NOT NULL DEFAULT now())`);
+  await q("DELETE FROM visitors WHERE last_seen < now() - interval '30 days'");
   await q('UPDATE users SET is_admin = (ukey = $1) WHERE is_admin <> (ukey = $1)', [ADMIN_KEY]);
+  // Il n'y a plus de comptes membres : leurs anciens ajouts passent à l'admin, puis les comptes sont supprimés
+  const adm = await one('SELECT id FROM users WHERE is_admin');
+  if (adm) {
+    await q('UPDATE resources SET user_id = $1 WHERE user_id IS DISTINCT FROM $1', [adm.id]);
+    await q('UPDATE modules SET created_by = $1 WHERE created_by IS NOT NULL AND created_by <> $1', [adm.id]);
+  }
+  await q('DELETE FROM users WHERE NOT is_admin');
 
   const SEED = [
     ['INF4011', 'Qualité du logiciel', 4],
@@ -306,23 +317,23 @@ app.use(cookieSession({
 }));
 
 app.use(ah(async (req, res, next) => {
-  res.locals.user = req.session.uid ? await one(`SELECT id, fullname, is_admin, notif_seen_id,
-    (last_seen IS NULL OR last_seen < now() - interval '1 minute') AS stale FROM users WHERE id = $1`, [req.session.uid]) : null;
+  // Seul l'administrateur a un compte ; tout le monde navigue sans connexion
+  res.locals.user = req.session.uid ? await one('SELECT id, fullname, is_admin FROM users WHERE id = $1 AND is_admin', [req.session.uid]) : null;
   if (req.session.uid && !res.locals.user) req.session.uid = null;
-  // Dernière activité (au plus une écriture par minute et par utilisateur) : sert à afficher qui est en ligne
-  if (res.locals.user?.stale) await q('UPDATE users SET last_seen = now() WHERE id = $1', [res.locals.user.id]);
   if (!req.session.csrf) req.session.csrf = crypto.randomBytes(16).toString('hex');
+  // Visiteur : identifiant aléatoire (compteur « en ligne ») + dernière notification vue, gardés dans le cookie
+  if (!req.session.vid) req.session.vid = crypto.randomBytes(9).toString('base64url');
+  if (req.session.seen == null) req.session.seen = (await one('SELECT COALESCE(MAX(id), 0)::int AS m FROM resources')).m;
+  if (!req.session.ls || Date.now() - req.session.ls > 60000) { // au plus une écriture par minute
+    req.session.ls = Date.now();
+    await q('INSERT INTO visitors (vid) VALUES ($1) ON CONFLICT (vid) DO UPDATE SET last_seen = now()', [req.session.vid]);
+  }
   next();
 }));
-
-function requireLogin(req, res, next) {
-  if (!res.locals.user) return res.redirect('/login?next=' + encodeURIComponent(req.originalUrl));
-  next();
-}
 // La liste des membres n'est visible que par l'administrateur (les autres voient seulement le nombre)
 function requireAdmin(req, res, next) {
   if (res.locals.user?.is_admin) return next();
-  res.status(403).send(page(res, 'Accès réservé', `<div class="card narrow"><h2>${icon('lock')}Accès réservé</h2><p class="muted">La liste des membres est réservée à l'administrateur.</p><a class="btn primary" href="/">Retour à l'accueil</a></div>`));
+  res.status(403).send(page(res, 'Accès réservé', `<div class="card narrow"><h2>${icon('lock')}Accès réservé</h2><p class="muted">Cette page est réservée à l'administrateur.</p><a class="btn primary" href="/">Retour à l'accueil</a></div>`));
 }
 // Seul l'administrateur peut ajouter (ressources, modules, fichiers)
 const canAdd = (u) => !!(u && u.is_admin);
@@ -356,13 +367,13 @@ const hiddenSems = async (u) => (u?.is_admin ? [] : await disabledSems()); // se
 const semSort = (a, b) => a.localeCompare(b, 'fr', { numeric: true });
 
 // ---------- Notifications ----------
-// Une notification = une ressource ajoutée par un autre membre. Non lue si son id > notif_seen_id.
-const unreadCount = async (u) => (await one(`SELECT COUNT(*)::int AS n FROM resources r JOIN modules m ON m.id = r.module_id
-  WHERE r.id > $1 AND (r.user_id IS NULL OR r.user_id <> $2) AND m.semester <> ALL($3::text[])`, [u.notif_seen_id, u.id, await hiddenSems(u)])).n;
-const notifList = async (u, limit) => q(`SELECT r.id, r.type, r.title, r.created_at, u.fullname, m.code
-  FROM resources r LEFT JOIN users u ON u.id = r.user_id JOIN modules m ON m.id = r.module_id
-  WHERE (r.user_id IS NULL OR r.user_id <> $1) AND m.semester <> ALL($3::text[]) ORDER BY r.id DESC LIMIT $2`, [u.id, limit, await hiddenSems(u)]);
-const markAllRead = (u) => q('UPDATE users SET notif_seen_id = (SELECT COALESCE(MAX(id), 0) FROM resources) WHERE id = $1', [u.id]);
+// Une notification = une ressource ajoutée depuis la dernière visite. Non lue si son id > req.session.seen (cookie du visiteur).
+const unreadCount = async (req, u) => (await one(`SELECT COUNT(*)::int AS n FROM resources r JOIN modules m ON m.id = r.module_id
+  WHERE r.id > $1 AND m.semester <> ALL($2::text[])`, [req.session.seen || 0, await hiddenSems(u)])).n;
+const notifList = async (u, limit) => q(`SELECT r.id, r.type, r.title, r.created_at, m.code
+  FROM resources r JOIN modules m ON m.id = r.module_id
+  WHERE m.semester <> ALL($2::text[]) ORDER BY r.id DESC LIMIT $1`, [limit, await hiddenSems(u)]);
+const markAllRead = async (req) => { req.session.seen = (await one('SELECT COALESCE(MAX(id), 0)::int AS m FROM resources')).m; };
 
 function timeAgo(d) {
   const s = Math.max(0, (Date.now() - new Date(d).getTime()) / 1000);
@@ -375,8 +386,8 @@ function timeAgo(d) {
 function notifItem(n, seenId) {
   const t = typeOf(n.type);
   return `<a class="notif ${n.id > seenId ? 'unread' : ''}" href="/r/${n.id}">
-    ${avatar(shown(n.fullname), 'sm')}
-    <span><span class="ntext"><b>${esc(shown(n.fullname) || 'Un membre')}</b> a ajouté ${esc(t.label.toLowerCase())} <b>${esc(n.title)}</b></span>
+    ${avatar(ADMIN_PUBLIC, 'sm')}
+    <span><span class="ntext"><b>${esc(ADMIN_PUBLIC)}</b> a ajouté ${esc(t.label.toLowerCase())} <b>${esc(n.title)}</b></span>
     <small>${icon(t.icon)}${esc(n.code)} · ${timeAgo(n.created_at)}</small></span></a>`;
 }
 function bell(req, u, notif) {
@@ -386,7 +397,7 @@ function bell(req, u, notif) {
     <div class="bell-panel">
       <div class="bell-head"><b>Notifications</b>
         <form method="post" action="/notifications/read">${csrf(req)}<button class="linkbtn">${icon('checks')}Tout marquer comme lu</button></form></div>
-      <div class="bell-list">${items.length ? items.map((i) => notifItem(i, u.notif_seen_id)).join('') : `<p class="bell-empty">${icon('bell', 'lg')}Aucune notification pour l'instant</p>`}</div>
+      <div class="bell-list">${items.length ? items.map((i) => notifItem(i, req.session.seen || 0)).join('') : `<p class="bell-empty">${icon('bell', 'lg')}Aucune notification pour l'instant</p>`}</div>
       <a class="bell-all" href="/notifications">Voir toutes les notifications</a>
     </div>
   </details>`;
@@ -397,6 +408,7 @@ function page(res, title, body, opts = {}) {
   const req = res.req;
   return `<!doctype html><html lang="fr"><head><meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="robots" content="noindex, nofollow">
 <title>${esc(title)} · Méthode Polytechnique</title>
 <link rel="preconnect" href="https://fonts.googleapis.com"><link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
 <link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700;800&display=swap">
@@ -406,14 +418,14 @@ function page(res, title, body, opts = {}) {
 ${opts.bare ? '' : `<header class="topbar"><div class="wrap">
   <a class="brand" href="/"><span class="logo">${icon('cap')}</span><span><b>Méthode Polytechnique</b><small>Plateforme de partage</small></span></a>
   <form class="search" action="/search">${icon('search')}<input name="q" placeholder="Rechercher un cours, un TP, un examen…" value="${esc(opts.q || '')}"></form>
-  ${u ? `<nav>${canAdd(u) ? `<a class="btn primary" href="/add">${icon('plus')}Ajouter</a>` : ''}
-    ${u.is_admin ? `<a href="/membres" class="iconbtn" title="Membres">${icon('users')}</a>` : ''}
+  <nav>${u ? `<a class="btn primary" href="/add">${icon('plus')}Ajouter</a>
+    <a href="/membres" class="iconbtn" title="Visiteurs">${icon('users')}</a>` : ''}
     ${bell(req, u, res.locals.notif)}
-    <span class="who">${avatar(u.fullname, 'sm')}<span><b>${esc(u.fullname)}</b><small>${u.is_admin ? 'Administrateur' : 'Membre'}</small></span></span>
-    <a href="/logout" class="iconbtn" title="Déconnexion">${icon('logout')}</a></nav>` : ''}
+    ${u ? `<span class="who">${avatar(u.fullname, 'sm')}<span><b>${esc(u.fullname)}</b><small>Administrateur</small></span></span>
+    <a href="/logout" class="iconbtn" title="Déconnexion">${icon('logout')}</a>` : ''}</nav>
 </div></header>`}
 <main class="wrap">${body}</main>
-${u && !opts.bare ? `<script>
+${!opts.bare ? `<script>
 (function () {
   var bell = document.getElementById('bell'), badge = document.getElementById('bell-count');
   // Fermer le panneau en cliquant ailleurs
@@ -435,14 +447,14 @@ ${u && !opts.bare ? `<script>
   }, 30000);
 })();
 </script>` : ''}
-${opts.bare ? '' : '<footer><div class="wrap"><span>Méthode Polytechnique · partagez, révisez, réussissez.</span></div></footer>'}
+${opts.bare ? '' : `<footer><div class="wrap"><span>Méthode Polytechnique · partagez, révisez, réussissez.</span>${u ? '' : `<a class="adminlink" href="/login" title="Administration" aria-label="Administration">${icon('lock')}</a>`}</div></footer>`}
 </body></html>`;
 }
 
 // Rendu d'une page avec les notifications de l'utilisateur connecté
 async function render(res, title, body, opts = {}) {
   const u = res.locals.user;
-  if (u && !opts.bare && !res.locals.notif) res.locals.notif = { count: await unreadCount(u), items: await notifList(u, 8) };
+  if (!opts.bare && !res.locals.notif) res.locals.notif = { count: await unreadCount(res.req, u), items: await notifList(u, 8) };
   res.send(page(res, title, body, opts));
 }
 
@@ -452,7 +464,7 @@ function resourceRow(r) {
     <span class="ico">${icon(t.icon)}</span>
     <span class="meta"><b>${esc(r.title)}</b>
       <small><span class="tag">${t.label}</span>${r.code ? `<span class="dim">${esc(r.code)}</span>` : ''}${r.year ? `<span class="dim">${icon('calendar')}${esc(r.year)}</span>` : ''}${r.file_name ? `<span class="dim">${icon('clip')}Fichier</span>` : ''}</small></span>
-    <span class="by">${avatar(shown(r.fullname), 'sm')}<span><small>Ajouté par</small><b>${esc(shown(r.fullname) || 'Utilisateur supprimé')}</b><small>${fmtDate(r.created_at)}</small></span></span>
+    <span class="by">${avatar(ADMIN_PUBLIC, 'sm')}<span><small>Ajouté par</small><b>${esc(ADMIN_PUBLIC)}</b><small>${fmtDate(r.created_at)}</small></span></span>
   </a>`;
 }
 
@@ -461,10 +473,9 @@ app.get('/login', ah(async (req, res) => {
   if (res.locals.user) return res.redirect('/');
   const err = req.query.err ? `<p class="error">${esc(req.query.err)}</p>` : '';
   const next = esc(req.query.next || '/');
-  // Étape mot de passe : uniquement pour le compte administrateur
-  const adminStep = req.query.admin === '1';
-  const hasPw = adminStep && !!(await getSetting('admin_pw'));
-  const form = adminStep ? `
+  // Seul l'administrateur se connecte : la page demande directement son mot de passe
+  const hasPw = !!(await getSetting('admin_pw'));
+  const form = `
       <form method="post" action="/login">
         <h2>${icon('lock')}Compte administrateur</h2>
         <p class="muted">${hasPw ? 'Ce compte est protégé. Entrez le mot de passe administrateur.' : 'Première connexion : choisissez le mot de passe qui protégera ce compte (8 caractères min.).'}</p>
@@ -473,17 +484,9 @@ app.get('/login', ah(async (req, res) => {
         <label>Mot de passe<span class="field">${icon('lock')}<input name="password" type="password" required ${hasPw ? '' : 'minlength="8"'} autocomplete="${hasPw ? 'current-password' : 'new-password'}" autofocus></span></label>
         ${hasPw ? '' : `<label>Confirmer le mot de passe<span class="field">${icon('lock')}<input name="password2" type="password" required minlength="8" autocomplete="new-password"></span></label>`}
         <button class="btn primary full">${hasPw ? 'Entrer' : 'Créer le mot de passe et entrer'}</button>
-        <p class="switch"><a href="/login">← Ce n'est pas moi</a></p>
-      </form>` : `
-      <form method="post" action="/login">
-        <h2>Bienvenue</h2><p class="muted">Entrez votre nom d'utilisateur pour accéder au site.</p>
-        ${err}
-        ${csrf(req)}<input type="hidden" name="next" value="${next}">
-        <label>Nom d'utilisateur<span class="field">${icon('user')}<input name="username" required minlength="2" maxlength="30" autocomplete="username" autofocus placeholder="Votre nom"></span></label>
-        <button class="btn primary full">Entrer</button>
-        <p class="switch">Première visite ? Votre compte est créé automatiquement avec ce nom.</p>
+        <p class="switch"><a href="/">← Retour au site</a></p>
       </form>`;
-  res.send(page(res, 'Connexion', `
+  res.send(page(res, 'Administration', `
   <div class="auth">
     <div class="auth-hero">
       <span class="logo big">${icon('cap')}</span>
@@ -503,17 +506,14 @@ app.get('/login', ah(async (req, res) => {
 
 const safeNext = (n) => (typeof n === 'string' && n.startsWith('/') && !n.startsWith('//') ? n : '/');
 
-// Nom d'utilisateur seul : s'il existe on se connecte, sinon le compte est créé
+// Connexion de l'administrateur (mot de passe ; créé à la toute première connexion)
 app.post('/login', checkCsrf, ah(async (req, res) => {
-  const name = req.body.admin === '1' ? ADMIN_NAME : cleanName(req.body.username);
+  const name = ADMIN_NAME;
   const next = safeNext(req.body.next);
-  if (!NAME_RE.test(name))
-    return res.redirect('/login?next=' + encodeURIComponent(next) + '&err=' + encodeURIComponent("Nom invalide : 2 à 30 caractères (lettres, chiffres, espace, . _ -)"));
-  const key = userKey(name);
-  const isAdmin = key === ADMIN_KEY;
-  // Le compte administrateur (seul à pouvoir ajouter) exige un mot de passe
-  if (isAdmin) {
-    const back = (m) => res.redirect('/login?admin=1&next=' + encodeURIComponent(next) + (m ? '&err=' + encodeURIComponent(m) : ''));
+  const key = ADMIN_KEY;
+  const isAdmin = true;
+  {
+    const back = (m) => res.redirect('/login?next=' + encodeURIComponent(next) + (m ? '&err=' + encodeURIComponent(m) : ''));
     const pw = String(req.body.password || '');
     if (!pw) return back();
     const stored = await getSetting('admin_pw');
@@ -532,38 +532,31 @@ app.post('/login', checkCsrf, ah(async (req, res) => {
     await q('INSERT INTO users (ukey, fullname, is_admin, notif_seen_id) VALUES ($1, $2, $3, $4) ON CONFLICT (ukey) DO NOTHING', [key, isAdmin ? ADMIN_NAME : name, isAdmin, maxId]);
     u = await one('SELECT id FROM users WHERE ukey = $1', [key]);
   }
-  await q('UPDATE users SET last_seen = now() WHERE id = $1', [u.id]);
   req.session.uid = u.id;
   res.redirect(next);
 }));
 
-app.get('/logout', ah(async (req, res) => {
-  // Déconnexion : n'apparaît plus « en ligne »
-  if (res.locals.user) await q("UPDATE users SET last_seen = now() - interval '10 minutes' WHERE id = $1", [res.locals.user.id]);
-  req.session = null;
-  res.redirect('/login');
-}));
-
-app.use(requireLogin);
+app.get('/logout', (req, res) => { req.session.uid = null; res.redirect('/'); });
 
 // ---------- Accueil ----------
 app.get('/', ah(async (req, res) => {
   const mods = await q(`SELECT m.*, COUNT(r.id)::int AS n FROM modules m LEFT JOIN resources r ON r.module_id = m.id
     GROUP BY m.id ORDER BY m.semester, m.code`);
   const me = res.locals.user;
+  const isAdmin = !!me?.is_admin;
   const disabled = await disabledSems();
-  const hidden = me.is_admin ? [] : disabled;
+  const hidden = isAdmin ? [] : disabled;
   const statMap = Object.fromEntries((await q(`SELECT r.type, COUNT(*)::int AS n FROM resources r JOIN modules m ON m.id = r.module_id
     WHERE m.semester <> ALL($1::text[]) GROUP BY r.type`, [hidden])).map((s) => [s.type, s.n]));
   const recent = await q(`SELECT r.*, u.fullname, m.code FROM resources r LEFT JOIN users u ON u.id = r.user_id
     JOIN modules m ON m.id = r.module_id WHERE m.semester <> ALL($1::text[]) ORDER BY r.id DESC LIMIT 8`, [hidden]);
-  const { n: nUsers, online: nOnline } = await one(`SELECT COUNT(*)::int AS n, COUNT(*) FILTER (WHERE ${ONLINE_SQL})::int AS online FROM users`);
+  const nOnline = (await one(`SELECT COUNT(*)::int AS n FROM visitors WHERE ${ONLINE_SQL}`)).n;
   const bySem = {};
   for (const sem of disabled) bySem[sem] = [];
   for (const m of mods) (bySem[m.semester] ||= []).push(m);
   const sems = Object.keys(bySem).sort(semSort);
   // Carte de module : grisée et non cliquable pour les membres si le semestre est désactivé
-  const modCard = (m, off) => (off && !me.is_admin)
+  const modCard = (m, off) => (off && !isAdmin)
     ? `<div class="mod disabled" style="--c:${modColor(m.code)}" aria-disabled="true">
     <span class="mod-top"><span class="code">${esc(m.code)}</span>${icon('lock')}</span>
     <b>${esc(m.name)}</b><small>Bientôt disponible</small></div>`
@@ -574,17 +567,17 @@ app.get('/', ah(async (req, res) => {
 
   await render(res, 'Accueil', `
   <section class="hero">
-    <div><h1>Bonjour, ${esc(res.locals.user.fullname.split(' ')[0])}</h1>
+    <div><h1>Bienvenue</h1>
     <p>Résumés, TP corrigés, examens précédents — tout pour réviser avec la Méthode Polytechnique.</p></div>
-    <div class="hero-meta">${(() => { const inner = `${icon('user')}${nUsers} membre${nUsers > 1 ? 's' : ''}<i class="dot"></i>${nOnline} en ligne`;
-      return res.locals.user.is_admin ? `<a href="/membres" title="Voir les membres">${inner}</a>` : `<span class="count">${inner}</span>`; })()}<span>${icon('layers')}${mods.length} modules</span></div>
+    <div class="hero-meta">${(() => { const inner = `<i class="dot"></i>${nOnline} en ligne`;
+      return isAdmin ? `<a href="/membres" title="Voir les visiteurs">${inner}</a>` : `<span class="count">${inner}</span>`; })()}<span>${icon('layers')}${mods.length} modules</span></div>
   </section>
   <div class="stats">${Object.entries(TYPES).map(([k, t]) => `<div>${icon(t.icon)}<b>${statMap[k] || 0}</b><small>${t.label}</small></div>`).join('')}</div>
   ${sems.map((sem) => { const off = disabled.includes(sem), list = bySem[sem]; return `
   <h2 class="section${off ? ' off' : ''}">${icon(off ? 'lock' : 'folder')}${esc(sem)}${off ? '<span class="soon-tag">Bientôt disponible</span>' : ''}
-    ${me.is_admin && (off || sem === 'Semestre 8') ? `<form method="post" action="/semesters/toggle" class="semtoggle">${csrf(req)}<input type="hidden" name="sem" value="${esc(sem)}"><button class="btn">${off ? 'Activer pour les membres' : 'Désactiver'}</button></form>` : ''}</h2>
+    ${isAdmin && (off || sem === 'Semestre 8') ? `<form method="post" action="/semesters/toggle" class="semtoggle">${csrf(req)}<input type="hidden" name="sem" value="${esc(sem)}"><button class="btn">${off ? 'Activer pour tous' : 'Désactiver'}</button></form>` : ''}</h2>
   <div class="grid${off ? ' off' : ''}">${list.map((m) => modCard(m, off)).join('')}
-    ${!list.length && off && !me.is_admin ? `<div class="mod disabled placeholder">${icon('lock', 'lg')}<b>Bientôt disponible</b><small>Les modules du ${esc(sem)} arrivent prochainement</small></div>` : ''}
+    ${!list.length && off && !isAdmin ? `<div class="mod disabled placeholder">${icon('lock', 'lg')}<b>Bientôt disponible</b><small>Les modules du ${esc(sem)} arrivent prochainement</small></div>` : ''}
     ${canAdd(me) ? `<a class="mod add" href="/modules/new?semester=${encodeURIComponent(sem)}">${icon('plus', 'lg')}<b>Ajouter un module</b><small>${esc(sem)}</small></a>` : ''}
   </div>`; }).join('')}
   <h2 class="section">${icon('clock')}Derniers ajouts</h2>
@@ -634,7 +627,7 @@ app.get('/m/:id', ah(async (req, res) => {
   await render(res, m.name, `
   <a class="back" href="/">${icon('back')}Tous les modules</a>
   <div class="mod-head" style="--c:${modColor(m.code)}"><div><span class="code">${esc(m.code)}</span><h1>${esc(m.name)}</h1>
-    <p>${esc(m.semester)}${m.credits ? ' · ' + m.credits + ' crédits' : ''}${m.creator ? ` · ajouté par <b>${esc(shown(m.creator))}</b>` : ''}</p></div>
+    <p>${esc(m.semester)}${m.credits ? ' · ' + m.credits + ' crédits' : ''}</p></div>
     ${canAdd(res.locals.user) ? `<a class="btn primary" href="/add?module=${m.id}${type ? '&type=' + type : ''}">${icon('plus')}Ajouter à ce module</a>` : ''}</div>
   <div class="tabs"><a href="/m/${m.id}" class="${!type ? 'on' : ''}">${icon('layers')}Tout <i>${total}</i></a>
     ${Object.entries(TYPES).map(([k, t]) => `<a href="/m/${m.id}?type=${k}" class="${type === k ? 'on' : ''}">${icon(t.icon)}${t.label} <i>${counts[k] || 0}</i></a>`).join('')}</div>
@@ -653,7 +646,7 @@ function resourceForm(req, res, { r, mods, err, selMod, selType }) {
   <form method="post" action="${action}" enctype="multipart/form-data" class="card narrow" id="addform" data-direct="${storage.direct ? 1 : 0}">
     <input type="hidden" name="file_key" value=""><input type="hidden" name="file_name" value="">
     <h2>${icon(edit ? 'pencil' : 'plus')}${edit ? 'Modifier la ressource' : 'Ajouter une ressource'}</h2>
-    <p class="muted">${edit ? 'Les changements sont visibles immédiatement par tous les membres.' : `Elle sera visible par tous les membres, avec votre nom : <b>${esc(res.locals.user.fullname)}</b>.`}</p>${err ? `<p class="error">${esc(err)}</p>` : ''}
+    <p class="muted">${edit ? 'Les changements sont visibles immédiatement par tous les visiteurs.' : `Elle sera visible par tous les visiteurs (affichée « Ajouté par ${esc(ADMIN_PUBLIC)} »).`}</p>${err ? `<p class="error">${esc(err)}</p>` : ''}
     ${csrf(req)}
     <label>Catégorie</label>
     <div class="typepick">${Object.entries(TYPES).map(([k, t]) => `<label><input type="radio" name="type" value="${k}" ${k === selType ? 'checked' : ''}><span>${icon(t.icon)}${t.label}</span></label>`).join('')}</div>
@@ -816,7 +809,7 @@ app.get('/r/:id', ah(async (req, res) => {
   if ((await hiddenSems(res.locals.user)).includes(r.semester)) return soonPage(res, r.semester);
   const t = typeOf(r.type);
   const u = res.locals.user;
-  const canDelete = u.is_admin || u.id === r.user_id;
+  const canDelete = !!u?.is_admin;
   const isImg = r.file_name && /\.(png|jpe?g|gif|webp)$/i.test(r.file_name);
   const isPdf = r.file_name && /\.pdf$/i.test(r.file_name);
   await render(res, r.title, `
@@ -824,7 +817,7 @@ app.get('/r/:id', ah(async (req, res) => {
   <article class="card">
     <div class="res-head"><span class="tag big">${icon(t.icon)}${t.label}</span>${r.year ? `<span class="tag light">${icon('calendar')}${esc(r.year)}</span>` : ''}</div>
     <h1>${esc(r.title)}</h1>
-    <div class="author">${avatar(shown(r.fullname))}<span><small>Ajouté par</small><b>${esc(shown(r.fullname) || 'Utilisateur supprimé')}</b><small>${fmtDate(r.created_at)}${r.updated_at ? ` · modifié le ${fmtDate(r.updated_at)}` : ''}</small></span></div>
+    <div class="author">${avatar(ADMIN_PUBLIC)}<span><small>Ajouté par</small><b>${esc(ADMIN_PUBLIC)}</b><small>${fmtDate(r.created_at)}${r.updated_at ? ` · modifié le ${fmtDate(r.updated_at)}` : ''}</small></span></div>
     ${r.content ? `<div class="content">${esc(r.content)}</div>` : ''}
     ${r.file_name ? `<div class="file"><span class="fname">${icon('clip')}<span>${esc(r.file_name)}<small>${fmtSize(r.file_size)}</small></span></span>
       <span>${isPdf || isImg ? `<a class="btn ghost" href="/files/${r.id}?inline=1" target="_blank">${icon('eye')}Ouvrir</a>` : ''}<a class="btn primary" href="/files/${r.id}">${icon('download')}Télécharger</a></span></div>
@@ -838,7 +831,7 @@ app.post('/r/:id/delete', checkCsrf, ah(async (req, res) => {
   const id = intId(req.params.id);
   const r = id && await one('SELECT * FROM resources WHERE id = $1', [id]);
   const u = res.locals.user;
-  if (!r || !(u.is_admin || u.id === r.user_id)) return res.status(403), render(res, 'Interdit', '<div class="card"><h2>Action non autorisée</h2></div>');
+  if (!r || !u?.is_admin) return res.status(403), render(res, 'Interdit', '<div class="card"><h2>Action non autorisée</h2></div>');
   await q('DELETE FROM resources WHERE id = $1', [r.id]);
   if (r.file_path) await storage.del(r.file_path);
   res.redirect('/m/' + r.module_id);
@@ -861,11 +854,11 @@ app.get('/files/:id', ah(async (req, res) => {
 
 // ---------- Notifications ----------
 app.get('/notifications/count', ah(async (req, res) => {
-  res.set('Cache-Control', 'no-store').json({ unread: await unreadCount(res.locals.user) });
+  res.set('Cache-Control', 'no-store').json({ unread: await unreadCount(req, res.locals.user) });
 }));
 
 app.post('/notifications/read', checkCsrf, ah(async (req, res) => {
-  await markAllRead(res.locals.user);
+  await markAllRead(req);
   if (req.get('X-Requested-With') === 'fetch') return res.json({ ok: true });
   let back = '/';
   try { back = new URL(req.get('Referer')).pathname; } catch {}
@@ -874,12 +867,11 @@ app.post('/notifications/read', checkCsrf, ah(async (req, res) => {
 
 app.get('/notifications', ah(async (req, res) => {
   const u = res.locals.user;
-  const seen = u.notif_seen_id;
+  const seen = req.session.seen || 0;
   const items = await notifList(u, 100);
   const nNew = items.filter((i) => i.id > seen).length;
-  await markAllRead(u);
+  await markAllRead(req);
   res.locals.notif = { count: 0, items: items.slice(0, 8) };
-  res.locals.user = { ...u, notif_seen_id: Number.MAX_SAFE_INTEGER };
   await render(res, 'Notifications', `
   <a class="back" href="/">${icon('back')}Accueil</a>
   <div class="card narrow notif-page">
@@ -908,37 +900,18 @@ app.post('/semesters/toggle', requireAdmin, checkCsrf, ah(async (req, res) => {
 const ONLINE_SQL = "(last_seen IS NOT NULL AND last_seen > now() - interval '5 minutes')";
 
 app.get('/membres', requireAdmin, ah(async (req, res) => {
-  const users = await q(`SELECT u.id, u.fullname, u.is_admin, u.last_seen, u.created_at, ${ONLINE_SQL.replace(/last_seen/g, 'u.last_seen')} AS online,
-      (SELECT COUNT(*)::int FROM resources r WHERE r.user_id = u.id) AS n
-    FROM users u ORDER BY online DESC, u.last_seen DESC NULLS LAST, u.id`);
-  const online = users.filter((u) => u.online);
-  const row = (u) => `<div class="member ${u.online ? 'on' : ''}">
-    <span class="mav">${avatar(u.fullname)}<i class="dot" title="${u.online ? 'En ligne' : 'Hors ligne'}"></i></span>
-    <span class="minfo"><b>${esc(u.fullname)}${u.id === res.locals.user.id ? ' <small class="you">(vous)</small>' : ''}</b>
-      <small>${u.is_admin ? `<span class="tag">${icon('lock')}Administrateur</span>` : 'Membre'}${u.n ? ` · ${u.n} ajout${u.n > 1 ? 's' : ''}` : ''}</small></span>
-    <span class="mstatus">${u.online ? '<b class="live">En ligne</b>' : u.last_seen ? `Vu ${timeAgo(u.last_seen)}` : 'Jamais connecté'}</span>
-    ${u.is_admin ? '' : `<form method="post" action="/membres/${u.id}/delete" class="mdel" onsubmit="return confirm('Supprimer le compte « ${esc(u.fullname).replace(/'/g, '&#39;')} » ? Ses ajouts seront attribués à ${esc(ADMIN_NAME)}.')">${csrf(req)}<button class="iconbtn danger" title="Supprimer ce compte">${icon('trash')}</button></form>`}
-  </div>`;
-  await render(res, 'Membres', `
+  const v = await one(`SELECT COUNT(*) FILTER (WHERE ${ONLINE_SQL})::int AS online,
+      COUNT(*) FILTER (WHERE last_seen > now() - interval '1 day')::int AS day,
+      COUNT(*) FILTER (WHERE last_seen > now() - interval '7 days')::int AS week,
+      COUNT(*)::int AS month FROM visitors`);
+  const tile = (n, label, live) => `<div>${icon(live ? 'user' : 'clock')}<b${live ? ' class="live"' : ''}>${n}</b><small>${label}</small></div>`;
+  await render(res, 'Visiteurs', `
   <a class="back" href="/">${icon('back')}Accueil</a>
-  <div class="card narrow members">
-    <h2>${icon('user')}Membres</h2>
-    <p class="muted"><b class="live">${online.length} en ligne</b> · ${users.length} membre${users.length > 1 ? 's' : ''} au total</p>
-    ${online.length ? `<h3 class="mgroup">En ligne maintenant</h3>${online.map(row).join('')}` : ''}
-    ${users.length > online.length ? `<h3 class="mgroup">Hors ligne</h3>${users.filter((u) => !u.online).map(row).join('')}` : ''}
+  <div class="card narrow">
+    <h2>${icon('users')}Visiteurs</h2>
+    <p class="muted">Le site est ouvert sans connexion : les visiteurs sont anonymes (un appareil = un visiteur).</p>
+    <div class="stats">${tile(v.online, 'En ligne maintenant', true)}${tile(v.day, 'Dernières 24 h')}${tile(v.week, '7 derniers jours')}${tile(v.month, '30 derniers jours')}</div>
   </div>`);
-}));
-
-// Suppression d'un compte par l'admin : ses ressources et modules passent à l'administrateur
-app.post('/membres/:id/delete', requireAdmin, checkCsrf, ah(async (req, res) => {
-  const id = intId(req.params.id);
-  const target = id && await one('SELECT id, is_admin FROM users WHERE id = $1', [id]);
-  if (!target || target.is_admin) return res.redirect('/membres');
-  const admin = res.locals.user.id;
-  await q('UPDATE resources SET user_id = $1 WHERE user_id = $2', [admin, id]);
-  await q('UPDATE modules SET created_by = $1 WHERE created_by = $2', [admin, id]);
-  await q('DELETE FROM users WHERE id = $1', [id]);
-  res.redirect('/membres');
 }));
 
 // ---------- Recherche ----------

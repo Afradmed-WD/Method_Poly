@@ -3,13 +3,15 @@
 Plateforme de partage pour les étudiants de l'École Polytechnique : cours, résumés, TP + solutions, tests, examens précédents et consignes, classés par module (Semestre 7 configuré ; Semestre 8 affiché « Bientôt disponible », activable par l'admin).
 
 ## Fonctionnalités
-- Connexion par **nom d'utilisateur seul** (pas d'email ni de mot de passe) : le compte est créé à la première visite
-- **Seul le compte `afradmed-WD` peut ajouter, modifier** (catégorie, module, titre, année, contenu, fichier) **et supprimer** des ressources, et ajouter des modules. Ce compte est protégé par un mot de passe, choisi à sa première connexion.
-- Les autres membres consultent, téléchargent et reçoivent les notifications.
-- Ajout de modules et de ressources (texte et/ou fichier jusqu'à 50 Mo) par l'administrateur
-- Notifications (cloche) quand un autre membre ajoute quelque chose
-- Recherche par titre, contenu, module, année ou auteur
-- Nombre de membres et de personnes en ligne visible par tous ; la **liste des membres** (qui est en ligne, dernière visite) est réservée à l'administrateur
+- **Site ouvert sans connexion** : tout le monde consulte et télécharge directement
+- **Seul l'administrateur se connecte** (lien discret 🔒 en bas de page, mot de passe choisi à la première connexion) :
+  ajouter, modifier (catégorie, module, titre, année, contenu, fichier) et supprimer des ressources, ajouter des modules,
+  activer / désactiver un semestre (Semestre 8 « Bientôt disponible » par défaut)
+- Les ajouts s'affichent « Ajouté par Méthode Polytechnique » (aucun nom personnel)
+- Notifications (cloche) pour chaque visiteur quand une ressource est ajoutée
+- Nombre de visiteurs en ligne ; l'admin voit les statistiques (en ligne, 24 h, 7 j, 30 j)
+- Recherche par titre, contenu, module ou année
+- Pages non indexées par les moteurs de recherche
 
 ## Lancer en local
 ```
@@ -38,7 +40,7 @@ Le bucket de fichiers `fichiers` est créé automatiquement au premier démarrag
 2. Framework Preset : **Other** (ne rien changer d'autre).
 3. **Environment Variables** : ajouter `DATABASE_URL`, `SUPABASE_URL` et `SUPABASE_SERVICE_KEY`.
 4. **Deploy**. Le site est en ligne sur `https://method-poly.vercel.app` (ou un nom proche).
-5. Entrer avec le nom `afradmed-WD` et choisir tout de suite le mot de passe administrateur.
+5. Cliquer sur le 🔒 en bas de page et choisir tout de suite le mot de passe administrateur.
 
 À chaque `git push` sur GitHub, Vercel redéploie automatiquement.
 

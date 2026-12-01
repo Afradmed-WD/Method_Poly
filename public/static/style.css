@@ -293,3 +293,10 @@ iframe.preview { height: 75vh; }
 .iconbtn.danger { width: 32px; height: 32px; color: var(--g400); border-color: var(--g200); background: transparent; cursor: pointer; }
 .iconbtn.danger:hover { color: var(--danger); border-color: var(--danger); }
 .iconbtn.danger .i { width: 16px; height: 16px; }
+
+/* Lien discret vers l'administration (pied de page) */
+footer .wrap { align-items: center; }
+.adminlink { display: inline-grid; place-items: center; width: 28px; height: 28px; border-radius: 8px; color: var(--g600); opacity: .6; }
+.adminlink:hover { opacity: 1; color: var(--g300); }
+.adminlink .i { width: 15px; height: 15px; }
+.stats b.live { color: #16a34a; }
