@@ -19,6 +19,9 @@ const userKey = (s) => cleanName(s).toLowerCase(); // « Sara Benali » et « sa
 // Seul ce compte peut ajouter des ressources et des modules ; il est protégé par un mot de passe
 const ADMIN_NAME = process.env.ADMIN_USERNAME || 'afradmed-WD';
 const ADMIN_KEY = userKey(ADMIN_NAME);
+// Nom affiché aux membres à la place du nom du compte admin (le vrai nom n'apparaît jamais côté membres)
+const ADMIN_PUBLIC = process.env.ADMIN_DISPLAY_NAME || 'Méthode Polytechnique';
+const shown = (name) => (name && userKey(name) === ADMIN_KEY ? ADMIN_PUBLIC : name);
 const hashPw = (pw) => {
   const salt = crypto.randomBytes(16).toString('hex');
   return salt + ':' + crypto.scryptSync(pw, salt, 64).toString('hex');
@@ -325,8 +328,8 @@ function requireAdmin(req, res, next) {
 const canAdd = (u) => !!(u && u.is_admin);
 function requireAdder(req, res, next) {
   if (canAdd(res.locals.user)) return next();
-  if (req.path === '/upload-url') return res.status(403).json({ error: 'Ajout réservé à ' + ADMIN_NAME });
-  res.status(403).send(page(res, 'Accès réservé', `<div class="card narrow"><h2>${icon('lock')}Accès réservé</h2><p class="muted">Seul <b>${esc(ADMIN_NAME)}</b> peut ajouter des ressources et des modules. Vous pouvez consulter et télécharger tout le contenu.</p><a class="btn primary" href="/">Retour à l'accueil</a></div>`));
+  if (req.path === '/upload-url') return res.status(403).json({ error: "Ajout réservé à l'administrateur" });
+  res.status(403).send(page(res, 'Accès réservé', `<div class="card narrow"><h2>${icon('lock')}Accès réservé</h2><p class="muted">Seul l'administrateur peut ajouter des ressources et des modules. Vous pouvez consulter et télécharger tout le contenu.</p><a class="btn primary" href="/">Retour à l'accueil</a></div>`));
 }
 function checkCsrf(req, res, next) {
   if (!req.body || req.body._csrf !== req.session.csrf) return res.status(403).send(page(res, 'Erreur', '<div class="card"><h2>Session expirée</h2><p>Rechargez la page et réessayez.</p></div>'));
@@ -372,8 +375,8 @@ function timeAgo(d) {
 function notifItem(n, seenId) {
   const t = typeOf(n.type);
   return `<a class="notif ${n.id > seenId ? 'unread' : ''}" href="/r/${n.id}">
-    ${avatar(n.fullname, 'sm')}
-    <span><span class="ntext"><b>${esc(n.fullname || 'Un membre')}</b> a ajouté ${esc(t.label.toLowerCase())} <b>${esc(n.title)}</b></span>
+    ${avatar(shown(n.fullname), 'sm')}
+    <span><span class="ntext"><b>${esc(shown(n.fullname) || 'Un membre')}</b> a ajouté ${esc(t.label.toLowerCase())} <b>${esc(n.title)}</b></span>
     <small>${icon(t.icon)}${esc(n.code)} · ${timeAgo(n.created_at)}</small></span></a>`;
 }
 function bell(req, u, notif) {
@@ -449,7 +452,7 @@ function resourceRow(r) {
     <span class="ico">${icon(t.icon)}</span>
     <span class="meta"><b>${esc(r.title)}</b>
       <small><span class="tag">${t.label}</span>${r.code ? `<span class="dim">${esc(r.code)}</span>` : ''}${r.year ? `<span class="dim">${icon('calendar')}${esc(r.year)}</span>` : ''}${r.file_name ? `<span class="dim">${icon('clip')}Fichier</span>` : ''}</small></span>
-    <span class="by">${avatar(r.fullname, 'sm')}<span><small>Ajouté par</small><b>${esc(r.fullname || 'Utilisateur supprimé')}</b><small>${fmtDate(r.created_at)}</small></span></span>
+    <span class="by">${avatar(shown(r.fullname), 'sm')}<span><small>Ajouté par</small><b>${esc(shown(r.fullname) || 'Utilisateur supprimé')}</b><small>${fmtDate(r.created_at)}</small></span></span>
   </a>`;
 }
 
@@ -463,10 +466,10 @@ app.get('/login', ah(async (req, res) => {
   const hasPw = adminStep && !!(await getSetting('admin_pw'));
   const form = adminStep ? `
       <form method="post" action="/login">
-        <h2>${icon('lock')}${esc(ADMIN_NAME)}</h2>
+        <h2>${icon('lock')}Compte administrateur</h2>
         <p class="muted">${hasPw ? 'Ce compte est protégé. Entrez le mot de passe administrateur.' : 'Première connexion : choisissez le mot de passe qui protégera ce compte (8 caractères min.).'}</p>
         ${err}
-        ${csrf(req)}<input type="hidden" name="next" value="${next}"><input type="hidden" name="username" value="${esc(ADMIN_NAME)}">
+        ${csrf(req)}<input type="hidden" name="next" value="${next}"><input type="hidden" name="admin" value="1">
         <label>Mot de passe<span class="field">${icon('lock')}<input name="password" type="password" required ${hasPw ? '' : 'minlength="8"'} autocomplete="${hasPw ? 'current-password' : 'new-password'}" autofocus></span></label>
         ${hasPw ? '' : `<label>Confirmer le mot de passe<span class="field">${icon('lock')}<input name="password2" type="password" required minlength="8" autocomplete="new-password"></span></label>`}
         <button class="btn primary full">${hasPw ? 'Entrer' : 'Créer le mot de passe et entrer'}</button>
@@ -502,7 +505,7 @@ const safeNext = (n) => (typeof n === 'string' && n.startsWith('/') && !n.starts
 
 // Nom d'utilisateur seul : s'il existe on se connecte, sinon le compte est créé
 app.post('/login', checkCsrf, ah(async (req, res) => {
-  const name = cleanName(req.body.username);
+  const name = req.body.admin === '1' ? ADMIN_NAME : cleanName(req.body.username);
   const next = safeNext(req.body.next);
   if (!NAME_RE.test(name))
     return res.redirect('/login?next=' + encodeURIComponent(next) + '&err=' + encodeURIComponent("Nom invalide : 2 à 30 caractères (lettres, chiffres, espace, . _ -)"));
@@ -631,7 +634,7 @@ app.get('/m/:id', ah(async (req, res) => {
   await render(res, m.name, `
   <a class="back" href="/">${icon('back')}Tous les modules</a>
   <div class="mod-head" style="--c:${modColor(m.code)}"><div><span class="code">${esc(m.code)}</span><h1>${esc(m.name)}</h1>
-    <p>${esc(m.semester)}${m.credits ? ' · ' + m.credits + ' crédits' : ''}${m.creator ? ` · ajouté par <b>${esc(m.creator)}</b>` : ''}</p></div>
+    <p>${esc(m.semester)}${m.credits ? ' · ' + m.credits + ' crédits' : ''}${m.creator ? ` · ajouté par <b>${esc(shown(m.creator))}</b>` : ''}</p></div>
     ${canAdd(res.locals.user) ? `<a class="btn primary" href="/add?module=${m.id}${type ? '&type=' + type : ''}">${icon('plus')}Ajouter à ce module</a>` : ''}</div>
   <div class="tabs"><a href="/m/${m.id}" class="${!type ? 'on' : ''}">${icon('layers')}Tout <i>${total}</i></a>
     ${Object.entries(TYPES).map(([k, t]) => `<a href="/m/${m.id}?type=${k}" class="${type === k ? 'on' : ''}">${icon(t.icon)}${t.label} <i>${counts[k] || 0}</i></a>`).join('')}</div>
@@ -821,7 +824,7 @@ app.get('/r/:id', ah(async (req, res) => {
   <article class="card">
     <div class="res-head"><span class="tag big">${icon(t.icon)}${t.label}</span>${r.year ? `<span class="tag light">${icon('calendar')}${esc(r.year)}</span>` : ''}</div>
     <h1>${esc(r.title)}</h1>
-    <div class="author">${avatar(r.fullname)}<span><small>Ajouté par</small><b>${esc(r.fullname || 'Utilisateur supprimé')}</b><small>${fmtDate(r.created_at)}${r.updated_at ? ` · modifié le ${fmtDate(r.updated_at)}` : ''}</small></span></div>
+    <div class="author">${avatar(shown(r.fullname))}<span><small>Ajouté par</small><b>${esc(shown(r.fullname) || 'Utilisateur supprimé')}</b><small>${fmtDate(r.created_at)}${r.updated_at ? ` · modifié le ${fmtDate(r.updated_at)}` : ''}</small></span></div>
     ${r.content ? `<div class="content">${esc(r.content)}</div>` : ''}
     ${r.file_name ? `<div class="file"><span class="fname">${icon('clip')}<span>${esc(r.file_name)}<small>${fmtSize(r.file_size)}</small></span></span>
       <span>${isPdf || isImg ? `<a class="btn ghost" href="/files/${r.id}?inline=1" target="_blank">${icon('eye')}Ouvrir</a>` : ''}<a class="btn primary" href="/files/${r.id}">${icon('download')}Télécharger</a></span></div>
@@ -944,7 +947,7 @@ app.get('/search', ah(async (req, res) => {
   const like = '%' + qs.replace(/[\\%_]/g, '') + '%';
   const rows = qs ? await q(`SELECT r.*, u.fullname, m.code FROM resources r LEFT JOIN users u ON u.id = r.user_id
     JOIN modules m ON m.id = r.module_id
-    WHERE (r.title ILIKE $1 OR r.content ILIKE $1 OR m.name ILIKE $1 OR m.code ILIKE $1 OR r.year ILIKE $1 OR u.fullname ILIKE $1)
+    WHERE (r.title ILIKE $1 OR r.content ILIKE $1 OR m.name ILIKE $1 OR m.code ILIKE $1 OR r.year ILIKE $1)
       AND m.semester <> ALL($2::text[])
     ORDER BY r.id DESC LIMIT 100`, [like, await hiddenSems(res.locals.user)]) : [];
   await render(res, 'Recherche', `
