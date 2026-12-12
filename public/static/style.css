@@ -300,3 +300,17 @@ footer .wrap { align-items: center; }
 .adminlink:hover { opacity: 1; color: var(--g300); }
 .adminlink .i { width: 15px; height: 15px; }
 .stats b.live { color: #16a34a; }
+
+/* Code PIN d'accès */
+.pinbox { max-width: 400px; margin: 0 auto; min-height: 100vh; display: flex; flex-direction: column; justify-content: center; gap: 22px; padding: 32px 0; }
+.pinbrand { text-align: center; }
+.pinbrand .logo { margin: 0 auto; background: var(--black); color: var(--white); }
+.pinbrand h1 { font-size: 28px; font-weight: 800; letter-spacing: -.03em; margin: 16px 0 0; }
+.pinbox .card { padding: 28px; border-radius: 20px; box-shadow: 0 20px 60px rgba(0,0,0,.08); }
+.pinbox .card h2 { margin-top: 0; }
+.pinbox .error { margin: 14px 0 0; }
+.pininput { font-size: 22px; letter-spacing: .4em; text-align: center; }
+.pinbox .adminlink { align-self: center; }
+.pinform { display: grid; gap: 4px; }
+.pinform .btn { margin-top: 14px; justify-self: start; }
+.okmsg { background: #eef8f0; color: #1f7a3a; padding: 11px 14px; border-radius: 10px; font-weight: 600; font-size: 14px; border: 1px solid #cfe9d6; display: flex; gap: 8px; align-items: center; }

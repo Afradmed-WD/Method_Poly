@@ -3,7 +3,7 @@
 Plateforme de partage pour les étudiants de l'École Polytechnique : cours, résumés, TP + solutions, tests, examens précédents et consignes, classés par module (Semestre 7 configuré ; Semestre 8 affiché « Bientôt disponible », activable par l'admin).
 
 ## Fonctionnalités
-- **Site ouvert sans connexion** : tout le monde consulte et télécharge directement
+- **Accès par code PIN** : les visiteurs entrent un code partagé (4 à 8 chiffres) défini par l'admin dans la page Visiteurs ; le changer oblige tout le monde à entrer le nouveau. Tant qu'aucun code n'est défini, le site est fermé aux visiteurs.
 - **Seul l'administrateur se connecte** (lien discret 🔒 en bas de page, mot de passe choisi à la première connexion) :
   ajouter, modifier (catégorie, module, titre, année, contenu, fichier) et supprimer des ressources, ajouter des modules,
   activer / désactiver un semestre (Semestre 8 « Bientôt disponible » par défaut)
@@ -40,7 +40,7 @@ Le bucket de fichiers `fichiers` est créé automatiquement au premier démarrag
 2. Framework Preset : **Other** (ne rien changer d'autre).
 3. **Environment Variables** : ajouter `DATABASE_URL`, `SUPABASE_URL` et `SUPABASE_SERVICE_KEY`.
 4. **Deploy**. Le site est en ligne sur `https://method-poly.vercel.app` (ou un nom proche).
-5. Cliquer sur le 🔒 en bas de page et choisir tout de suite le mot de passe administrateur.
+5. Cliquer sur le 🔒 en bas de page et choisir tout de suite le mot de passe administrateur. Puis, dans Visiteurs, définir le code PIN d'accès.
 
 À chaque `git push` sur GitHub, Vercel redéploie automatiquement.
 

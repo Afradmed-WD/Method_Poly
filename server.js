@@ -321,6 +321,14 @@ app.use(ah(async (req, res, next) => {
   res.locals.user = req.session.uid ? await one('SELECT id, fullname, is_admin FROM users WHERE id = $1 AND is_admin', [req.session.uid]) : null;
   if (req.session.uid && !res.locals.user) req.session.uid = null;
   if (!req.session.csrf) req.session.csrf = crypto.randomBytes(16).toString('hex');
+  // Code PIN obligatoire pour entrer (sauf l'admin et les pages de connexion)
+  if (!res.locals.user && !PIN_FREE.has(req.path)) {
+    const stored = await getSetting('site_pin');
+    if (!stored || req.session.pin !== pinTag(stored)) {
+      if (req.method !== 'GET' || req.path === '/notifications/count' || req.path === '/upload-url') return res.status(401).json({ error: 'Code PIN requis' });
+      return res.status(401).send(pinPage(req, !stored, req.query.err));
+    }
+  }
   // Visiteur : identifiant aléatoire (compteur « en ligne ») + dernière notification vue, gardés dans le cookie
   if (!req.session.vid) req.session.vid = crypto.randomBytes(9).toString('base64url');
   if (req.session.seen == null) req.session.seen = (await one('SELECT COALESCE(MAX(id), 0)::int AS m FROM resources')).m;
@@ -330,6 +338,37 @@ app.use(ah(async (req, res, next) => {
   }
   next();
 }));
+// ---------- Code PIN d'accès ----------
+// Un seul code partagé ; stocké haché. Le changer déconnecte tous les visiteurs (leur cookie garde l'empreinte de l'ancien).
+const PIN_FREE = new Set(['/pin', '/login', '/logout']);
+const PIN_RE = /^\d{4,8}$/;
+const pinTag = (stored) => crypto.createHash('sha256').update('pin:' + stored).digest('hex').slice(0, 16);
+// Anti force brute : 8 essais ratés par adresse IP, puis 15 min d'attente
+const pinFails = new Map();
+const pinBlocked = (ip) => { const f = pinFails.get(ip); if (f && Date.now() - f.t > 15 * 60000) { pinFails.delete(ip); return false; } return !!f && f.n >= 8; };
+const pinFail = (ip) => { const f = pinFails.get(ip) || { n: 0, t: Date.now() }; f.n++; f.t = Date.now(); pinFails.set(ip, f); };
+function pinPage(req, notSet, err) {
+  const body = notSet
+    ? `<h2>${icon('lock')}Site fermé</h2><p class="muted">L'accès est protégé par un code PIN qui n'a pas encore été défini. Revenez un peu plus tard.</p>`
+    : `<form method="post" action="/pin">
+        <h2>${icon('lock')}Code d'accès</h2>
+        <p class="muted">Entrez le code PIN pour accéder aux cours, TP et examens.</p>
+        ${err ? `<p class="error">${esc(err)}</p>` : ''}
+        ${csrf(req)}<input type="hidden" name="next" value="${esc(req.originalUrl)}">
+        <label>Code PIN<span class="field">${icon('lock')}<input class="pininput" name="pin" type="password" inputmode="numeric" pattern="[0-9]*" maxlength="8" required autocomplete="off" autofocus></span></label>
+        <button class="btn primary full">Entrer</button>
+      </form>`;
+  return `<!doctype html><html lang="fr"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="robots" content="noindex, nofollow"><title>Code d'accès · Méthode Polytechnique</title>
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700;800&display=swap">
+<link rel="stylesheet" href="/static/style.css"></head><body class="bare">
+<main class="wrap"><div class="pinbox">
+  <div class="pinbrand"><span class="logo big">${icon('cap')}</span><h1>Méthode Polytechnique</h1></div>
+  <div class="card">${body}</div>
+  <a class="adminlink" href="/login" title="Administration" aria-label="Administration">${icon('lock')}</a>
+</div></main></body></html>`;
+}
+
 // La liste des membres n'est visible que par l'administrateur (les autres voient seulement le nombre)
 function requireAdmin(req, res, next) {
   if (res.locals.user?.is_admin) return next();
@@ -455,6 +494,8 @@ ${opts.bare ? '' : `<footer><div class="wrap"><span>Méthode Polytechnique · pa
 async function render(res, title, body, opts = {}) {
   const u = res.locals.user;
   if (!opts.bare && !res.locals.notif) res.locals.notif = { count: await unreadCount(res.req, u), items: await notifList(u, 8) };
+  // Rappel à l'admin tant que le code PIN n'est pas défini (le site reste fermé aux visiteurs)
+  if (u?.is_admin && !(await getSetting('site_pin'))) body = `<p class="error">${icon('lock')} Le site est fermé aux visiteurs : aucun code PIN n'est défini. <a href="/membres#pin">Définir le code</a></p>` + body;
   res.send(page(res, title, body, opts));
 }
 
@@ -536,7 +577,37 @@ app.post('/login', checkCsrf, ah(async (req, res) => {
   res.redirect(next);
 }));
 
-app.get('/logout', (req, res) => { req.session.uid = null; res.redirect('/'); });
+// L'admin qui se déconnecte reste sur le site (il connaît le code)
+app.get('/logout', ah(async (req, res) => {
+  if (res.locals.user) { const s = await getSetting('site_pin'); if (s) req.session.pin = pinTag(s); }
+  req.session.uid = null; res.redirect('/');
+}));
+
+// Saisie du code PIN par un visiteur
+app.post('/pin', checkCsrf, ah(async (req, res) => {
+  const u = new URL(safeNext(req.body.next), 'http://x');
+  u.searchParams.delete('err');
+  const next = u.pathname + u.search;
+  const back = (m) => { u.searchParams.set('err', m); res.redirect(u.pathname + u.search); };
+  const stored = await getSetting('site_pin');
+  if (!stored) return res.redirect('/');
+  if (pinBlocked(req.ip)) return back('Trop d\'essais. Réessayez dans 15 minutes.');
+  const pin = String(req.body.pin || '').trim();
+  if (!PIN_RE.test(pin) || !checkPw(pin, stored)) { pinFail(req.ip); await new Promise((r) => setTimeout(r, 800)); return back('Code incorrect'); }
+  pinFails.delete(req.ip);
+  req.session.pin = pinTag(stored);
+  res.redirect(next);
+}));
+
+// L'admin définit ou change le code PIN (tous les visiteurs devront entrer le nouveau)
+app.post('/pin/set', requireAdmin, checkCsrf, ah(async (req, res) => {
+  const pin = String(req.body.pin || '').trim();
+  const back = (m) => res.redirect('/membres?' + m);
+  if (!PIN_RE.test(pin)) return back('pinerr=' + encodeURIComponent('Le code doit contenir 4 à 8 chiffres'));
+  if (pin !== String(req.body.pin2 || '').trim()) return back('pinerr=' + encodeURIComponent('Les deux codes ne correspondent pas'));
+  await q('INSERT INTO settings (k, v) VALUES ($1, $2) ON CONFLICT (k) DO UPDATE SET v = EXCLUDED.v', ['site_pin', hashPw(pin)]);
+  back('pinok=1');
+}));
 
 // ---------- Accueil ----------
 app.get('/', ah(async (req, res) => {
@@ -904,6 +975,7 @@ app.get('/membres', requireAdmin, ah(async (req, res) => {
       COUNT(*) FILTER (WHERE last_seen > now() - interval '1 day')::int AS day,
       COUNT(*) FILTER (WHERE last_seen > now() - interval '7 days')::int AS week,
       COUNT(*)::int AS month FROM visitors`);
+  const hasPin = !!(await getSetting('site_pin'));
   const tile = (n, label, live) => `<div>${icon(live ? 'user' : 'clock')}<b${live ? ' class="live"' : ''}>${n}</b><small>${label}</small></div>`;
   await render(res, 'Visiteurs', `
   <a class="back" href="/">${icon('back')}Accueil</a>
@@ -911,6 +983,17 @@ app.get('/membres', requireAdmin, ah(async (req, res) => {
     <h2>${icon('users')}Visiteurs</h2>
     <p class="muted">Le site est ouvert sans connexion : les visiteurs sont anonymes (un appareil = un visiteur).</p>
     <div class="stats">${tile(v.online, 'En ligne maintenant', true)}${tile(v.day, 'Dernières 24 h')}${tile(v.week, '7 derniers jours')}${tile(v.month, '30 derniers jours')}</div>
+  </div>
+  <div class="card narrow" id="pin">
+    <h2>${icon('lock')}Code d'accès</h2>
+    <p class="muted">${hasPin ? 'Le site est protégé par un code PIN. Le changer oblige tous les visiteurs à entrer le nouveau code.' : '<b>Aucun code défini : le site est fermé aux visiteurs.</b> Choisissez un code PIN pour l\'ouvrir.'}</p>
+    ${req.query.pinok ? `<p class="okmsg">${icon('check')}Code PIN enregistré.</p>` : ''}
+    ${req.query.pinerr ? `<p class="error">${esc(req.query.pinerr)}</p>` : ''}
+    <form method="post" action="/pin/set" class="pinform">${csrf(req)}
+      <label>${hasPin ? 'Nouveau code' : 'Code PIN'} (4 à 8 chiffres)<input name="pin" type="password" inputmode="numeric" pattern="[0-9]{4,8}" maxlength="8" required autocomplete="new-password"></label>
+      <label>Confirmer le code<input name="pin2" type="password" inputmode="numeric" pattern="[0-9]{4,8}" maxlength="8" required autocomplete="new-password"></label>
+      <button class="btn primary">${hasPin ? 'Changer le code' : 'Définir le code'}</button>
+    </form>
   </div>`);
 }));
 
